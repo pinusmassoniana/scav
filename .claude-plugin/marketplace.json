@@ -1,6 +1,8 @@
 {
   "name": "scav",
-  "description": "Local marketplace for Scav, the plugin aggregator",
+  "metadata": {
+    "description": "Local marketplace for Scav, the plugin aggregator"
+  },
   "owner": {
     "name": "dondoe"
   },
@@ -8,7 +10,7 @@
     {
       "name": "scav",
       "description": "Aggregator: profiles your Claude + Codex conversations and ingests only the plugin components you use",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "source": "./"
     }
   ]

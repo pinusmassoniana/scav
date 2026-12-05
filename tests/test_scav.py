@@ -199,12 +199,16 @@ def test_find_ranks_disabled_and_catalog_components_by_rare_need_words(tmp_path,
         "m": {"installLocation": str(mkt)}, "bare": {"installLocation": str(tmp_path / "nocatalog")}}))
     (claude / "settings.json").write_text(json.dumps({"enabledPlugins": {"b@m": True}}))
     (tmp_path / "state").mkdir()
-    (tmp_path / "state/manifest.json").write_text(json.dumps({"origin": {"scav:code-review": "agent:a:code-review"}}))
+    dest = make_plugin(tmp_path, "scav", {"agents/code-review.md": "installed"})
+    (tmp_path / "state/manifest.json").write_text(json.dumps(
+        {"dest": str(dest), "origin": {"scav:code-review": "agent:a:code-review"}}))
 
     scav.find("review frontend accessibility", limit=3, claude=claude)
     rows = [r.split("\t") for r in capsys.readouterr().out.splitlines()]
-    assert [r[0] for r in rows] == ["skill:a:frontend-a11y", "agent:a:code-review", "command:a:epic-review"]
-    assert [r[2] for r in rows] == ["off", "in-scav", "off"]
+    assert rows[0][0] == "skill:a@m:frontend-a11y"
+    assert {r[0]: r[2] for r in rows} == {
+        "skill:a@m:frontend-a11y": "off", "agent:a@m:code-review": "in-scav", "command:a@m:epic-review": "off"
+    }
 
     scav.find("review frontend accessibility", limit=5, catalogs=True, claude=claude)
     rows = [r.split("\t") for r in capsys.readouterr().out.splitlines()]
@@ -212,7 +216,7 @@ def test_find_ranks_disabled_and_catalog_components_by_rare_need_words(tmp_path,
     assert "plugin:a@m" not in [r[0] for r in rows]  # installed plugins come from the inventory, not the catalog
 
     scav.find("review keyboard", limit=1, claude=claude)  # plain overlap would pick a short "review" match
-    assert capsys.readouterr().out.startswith("skill:a:frontend-a11y")
+    assert capsys.readouterr().out.startswith("skill:a@m:frontend-a11y")
 
     scav.find("kubernetes helm", claude=claude)
     assert capsys.readouterr().out.startswith("no component matches")
@@ -594,7 +598,7 @@ def test_inventory_counts_only_held_fetched_components_but_find_sees_all(tmp_pat
     assert held == ["skill:gh-o-big:kept", "skill:gh-o-big:pinned"]
     assert len(scav.inventory(claude, all_fetched=True)) == 3
     scav.find("widget helper", limit=10, claude=claude)
-    assert "skill:gh-o-big:other" in capsys.readouterr().out
+    assert "skill:github:o/big:other:skills/other" in capsys.readouterr().out
 
 
 def test_synced_plugins_are_inventory_sources_on_unless_disabled(tmp_path, monkeypatch):
@@ -643,9 +647,9 @@ def test_find_ranks_mcp_servers_and_hooks_by_what_they_do(tmp_path, monkeypatch,
     assert "Refuse git push --force" in hook and "Safety rails for git" in hook
 
     scav.find("browser screenshots forms", limit=2, claude=claude)
-    assert [r.split("\t")[0] for r in capsys.readouterr().out.splitlines()] == ["mcp:pw:browser", "skill:other:mockups"]
+    assert [r.split("\t")[0] for r in capsys.readouterr().out.splitlines()] == ["mcp:pw@m:browser", "skill:other@m:mockups"]
     scav.find("refuse force push", limit=1, claude=claude)
-    assert capsys.readouterr().out.startswith("hook:guard:all")
+    assert capsys.readouterr().out.startswith("hook:guard@m:all")
 
 
 def test_mcp_calls_and_acting_hooks_count_as_uses_by_plugin_and_scav_names(tmp_path, monkeypatch):
@@ -753,7 +757,7 @@ def test_eval_mcp_needs_run_servers_and_writes_no_row_when_the_server_never_conn
             Path(cmd[cmd.index("--json") + 1]).write_text(json.dumps({"costUsd": 0.2, "cases": cases}))
         return subprocess.CompletedProcess(cmd, 0, "", "")
     monkeypatch.setattr(scav.subprocess, "run", fake_run)
-    run = lambda **kw: scav.eval_components(["mcp:pw:browser", "hook:guard:all"], 1.0, days=3650, claude=claude, **kw) \
+    run = lambda **kw: scav.eval_components(["mcp:pw:browser", "hook:guard:all"], 1.0, days=3650, claude=claude, from_history=True, **kw) \
         or json.loads(capsys.readouterr().out)
 
     out = run()
@@ -874,7 +878,7 @@ def test_restore_reenables_every_disabled_source_and_keeps_failures(tmp_path, mo
     except SystemExit as e:
         assert "b@m" in str(e)
     assert enabled == ["a@m", "b@m"] and scav.load_manifest()["disable"] == ["b@m"]
-    assert not (dest / "skills/a").exists()
+    assert (dest / "skills/a/SKILL.md").is_file()
 
 
 def test_failed_judge_calls_are_no_evidence():
@@ -919,7 +923,7 @@ def test_apply_refuses_clashing_mcp_server_names(tmp_path, monkeypatch):
         assert "b-x" in str(e)
 
 
-def test_an_interrupted_apply_is_fully_undone_by_restore(tmp_path, monkeypatch):
+def test_failed_staged_version_bump_leaves_live_state_untouched(tmp_path, monkeypatch):
     claude, dest, sel = scav_setup(tmp_path, monkeypatch, {"p": {
         "skills/a/SKILL.md": "---\nname: a\ndescription: alpha\n---\n",
         "hooks/hooks.json": json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "s.sh"}]}]}}),
@@ -932,9 +936,7 @@ def test_an_interrupted_apply_is_fully_undone_by_restore(tmp_path, monkeypatch):
         scav.apply(sel, claude=claude, dest=dest)
     except OSError:
         pass
-    assert json.loads((dest / ".mcp.json").read_text())["mcpServers"]["srv"]["env"]["CLAUDE_PLUGIN_ROOT"]
-    monkeypatch.setattr(scav, "bump_version", lambda dest: None)
-    scav.restore()
+    assert not scav.load_manifest()
     assert not any((dest / rel).exists() for rel in ("skills/a", "hooks/hooks.json", ".mcp.json"))
 
 
@@ -990,7 +992,7 @@ def test_calibration_screening_counts_toward_the_budget(tmp_path, monkeypatch):
         calls.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"total_cost_usd": 1.0, "structured_output": {"answerable": True}}))
     monkeypatch.setattr(scav.subprocess, "run", fake_run)
-    scav.eval_components([], 0.01, limit=4, dry=True, calibrate=True, claude=tmp_path / "claude")
+    scav.eval_components([], 0.01, limit=4, calibrate=True, claude=tmp_path / "claude", from_history=True)
     assert len(calls) == 1 and scav.SPEND["usd"] == 1.0
 
 
@@ -1191,7 +1193,7 @@ def test_held_components_whose_source_was_removed_are_dropped_with_a_warning(tmp
     del reg["plugins"]["q@m"]
     (claude / "plugins/installed_plugins.json").write_text(json.dumps(reg))
     scav.apply(sel, claude=claude, dest=dest)
-    assert "dropped, source no longer installed: skill:q:b" in capsys.readouterr().out
+    assert "dropped, source no longer installed: skill:q@m:b" in capsys.readouterr().out
     assert sorted(scav.load_manifest()["origin"].values()) == ["skill:p:a"]
     sel.write_text(json.dumps({"keep": ["skill:p:a", "skill:q:typo"]}))
     try:
@@ -1249,7 +1251,7 @@ def test_dropped_ids_stay_dropped_on_the_next_apply(tmp_path, monkeypatch, capsy
     (claude / "plugins/installed_plugins.json").write_text(json.dumps(reg))
     scav.apply(sel, claude=claude, dest=dest)
     scav.apply(sel, claude=claude, dest=dest)  # the selection still names it
-    assert scav.load_manifest()["gone"] == ["skill:q:b"]
+    assert scav.load_manifest()["gone"] == ["skill:q@m:b"]
     reg["plugins"]["q@m"] = q
     (claude / "plugins/installed_plugins.json").write_text(json.dumps(reg))
     scav.apply(sel, claude=claude, dest=dest)  # source is back: held again

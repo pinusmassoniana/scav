@@ -7,11 +7,12 @@ You are running Scav. `SCAV` means `uv run ${CLAUDE_PLUGIN_ROOT}/scripts/scav.py
 
 If `$ARGUMENTS` is `restore`, run `SCAV restore`, then REFRESH, report the output and stop.
 
-If `$ARGUMENTS` starts with `find`, follow the `scav:find-missing-skill` skill for the rest of the arguments and stop. Mid-task, the model invokes that skill on its own when it lacks a capability. `SCAV find "<need>" [--limit 5] [--catalogs] [--github]` ranks every installed component, including those of disabled plugins, by keyword overlap with the need. Each line shows id, plugin, status (`on`, `off`, `in-scav`, `not installed` for a plugin offered by a marketplace already on disk with `--catalogs`, `github ★N pushed DATE` for a SKILL.md found on GitHub with `--github`, `github ★N pushed DATE, listing only` for a GitHub plugin or `.mcp.json` offering MCP servers or hooks, or `fetched` for a component of a repo cloned by `SCAV fetch <owner>/<repo>`), tokens and description. MCP servers and hooks are described from disk without starting anything: the command or URL a server runs, the events, matchers, scripts and script comments of hooks, the plugin's description and the README lines naming a server. `SCAV add --trial <id…>` works like add but doesn't pin. Trials are listed under `trial` in `~/.scav/manifest.json`, and the next full run drops them if they went unused.
+If `$ARGUMENTS` starts with `find`, follow the `scav:find-missing-skill` skill and stop. Pass `--runtime claude --catalogs --json` for the initial search.
 
 If `$ARGUMENTS` starts with `unpin`, run `SCAV unpin <ids>`, report the output and stop.
 
-If `$ARGUMENTS` starts with `eval`, run `SCAV eval [--component <id>]… --max-cost-usd 5` in the background (it scores each skill, agent or command against a placebo skill via `claude plugin eval` and appends to `~/.scav/evals/history.jsonl`). With no ids it evaluates everything Scav holds: that is a long, paid run, so first state the budget and get a yes.
+If `$ARGUMENTS` starts with `eval`, first run `SCAV eval --dry-run [--component <id>]…`. Show the proposed cases and cost cap before a paid run. The default cases are synthetic; use `--cases-file` for a JSON array the user selected. A live run can use past prompts and referenced commit diffs only when the user explicitly opts in to `--from-history`. Preview uses no model calls.
+
 - MCP servers are scored only with `--run-servers`, which starts each server's real command, as the user, outside the eval sandbox, and lets the model call all of its tools, including ones that write or send, on the user's past prompts. The note for an unevaluated server shows that command: show it with that warning and get a yes before adding the flag. A server is judged against the same eval's no-server arm on prompts where its tools were used before, with a Sonnet judge that sees the tool results; one that never connects in the sandbox (OAuth, network, local state) gets a note, not a verdict.
 - Hooks get no verdict, because a hook acts across whole sessions and there is no single answer to judge. `hooks` in the output shows what each did in past sessions: runs that `ran`, printed `output`, `blocked` or hit an `error`, the number of `sessions`, and `shared_with` when another plugin ships the same command.
 If the output's `calibration.ok` is false, prune verdicts are held back as `uncalibrated`: offer `SCAV eval --calibrate` with the same `--model`/`--judge-model` (`--judge-model sonnet` for MCP servers; about $2 on Sonnet). Report the calibration line, then per component: verdict, delta and n (distinct prompts it fired on), fired rate, the `notes` for anything unevaluated, and the `hooks` evidence. Then stop.
@@ -21,7 +22,7 @@ If the output's `calibration.ok` is false, prune verdicts are held back as `unca
 The first word after `add` is the source. Everything after it is what the user wants from it, in plain language. Example: `add ecc@ecc the django testing stuff and a security reviewer`.
 
 1. **Install if needed.** Run `claude plugin list` to check.
-   - If the source is a GitHub `owner/repo` or a URL, run `claude plugin marketplace add <source>` first. Then install the plugin it offers with `claude plugin install <plugin>@<marketplace>`.
+   - A GitHub `owner/repo` or URL refers to an external marketplace. Confirm the whole marketplace and plugin install if the user has only asked to inspect it. Once authorized, run `claude plugin marketplace add <source>` and `claude plugin install <plugin>@<marketplace>`.
    - Already-installed plugins are fine whether they are enabled or not.
 2. **List.** Run `SCAV list <plugin>`. It prints one line per component: id, always-on tokens, file path and description.
 3. **Match.** Pick the components that deliver what the user asked for.
@@ -35,7 +36,7 @@ The first word after `add` is the source. Everything after it is what the user w
    - whether to disable the source plugin. Default yes. Say no only if the user wants the rest of the plugin to stay live.
 
    Wait for a yes.
-5. **Apply.** Run `SCAV add <id…> [--disable <plugin@marketplace>]`. This pins the picks, so later `/scav` runs keep them even with zero uses. Then run `claude plugin disable <plugin@marketplace>` if disabling, then REFRESH. Surface any warnings. Tell the user to start a new session, and that `/scav unpin <id>` lets a later run prune a pick again.
+5. **Apply.** Run `SCAV add <id…> [--disable <plugin@marketplace>]`. This pins the picks, so later `/scav` runs keep them even with zero uses. Run REFRESH and verify the replacement components are available. Then disable the source plugin if approved. Surface any warnings. Verify the alias after updating Scav. Tell the user that `/scav unpin <id>` lets a later run prune a pick again.
 
 Stop here in add mode.
 
@@ -45,7 +46,7 @@ Follow these steps in order. `DAYS` is the number in `$ARGUMENTS`, or 90 if ther
 
 ## 1. Profile (deterministic)
 
-Run `uv run ${CLAUDE_PLUGIN_ROOT}/scripts/scav.py profile --days DAYS`. It writes these files:
+The full profile samples local Claude and Codex conversation history. Confirm that use before reading the conversational sample in a model session. Run `uv run ${CLAUDE_PLUGIN_ROOT}/scripts/scav.py profile --days DAYS`. It writes these files:
 - `~/.scav/inventory.tsv`: every installed component, one per line. Columns are `id` (`kind:plugin:name`), `uses` (real invocations in Claude transcripts; for an MCP server, calls to its tools; for hooks, runs that blocked or printed something), `cx` (Codex sessions that opened a same-named skill from its own `~/.codex/skills` copy, which is a related signal, not proof), `kw` (how much the description's words overlap with the user's prompts), `ev` (eval verdict, mean side-by-side score versus a placebo skill and the number of distinct prompts behind it, e.g. `keep+0.25/n6`, from `scav.py eval`; `-` if never evaluated), `tok` (always-on context cost), `enabled`, and `desc`.
 - `~/.scav/profile.md`: a deduplicated sample of what the user actually typed, from both Claude and Codex.
 - `~/.scav/profile.json`: totals, top invocations, the Codex skills with no plugin counterpart (these are workflow signals: look for plugin components that serve the same job). Plugins synced from claude.ai (`<name>@synced`) are ordinary sources: absorb what's used and put the plugin in `disable` like any other.
@@ -92,6 +93,6 @@ Ask for a yes before changing anything. The user may edit the selection first.
 ## 5. Apply (only after a yes)
 
 1. `uv run ${CLAUDE_PLUGIN_ROOT}/scripts/scav.py apply ~/.scav/selection.json`. Surface any `warnings`.
-2. For each id in `disable`, run `claude plugin disable <id>`.
-3. `claude plugin marketplace update scav && claude plugin update scav@scav`
+2. Update the Scav plugin and verify the replacement components are available.
+3. Disable the approved source plugins only after Scav has loaded the replacements.
 4. Tell the user to start a new session for the change to take effect, and that `/scav restore` undoes it.

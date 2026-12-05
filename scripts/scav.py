@@ -20,11 +20,13 @@
 """
 import argparse, base64, fcntl, hashlib, json, math, os, random, re, shutil, statistics, subprocess, sys, time
 from collections import Counter
+from tempfile import TemporaryDirectory, mkdtemp
 from pathlib import Path
 
 HOME = Path.home()
-CLAUDE = HOME / ".claude"
-CODEX = HOME / ".codex"
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser()
+CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser()
+RUNTIMES = ("claude", "codex", "gemini")
 STATE = HOME / ".scav"
 SELF = "scav"
 RESERVED = {SELF, "find-missing-skill"}  # Scav's own command and skill (skills-src/); ingested look-alikes get a plugin prefix
@@ -53,11 +55,19 @@ def installed_plugins(claude=CLAUDE):
     """[(plugin, plugin@marketplace, root, enabled)] for every installed plugin except Scav, plus the plugins synced
     from claude.ai (`<name>@synced`). Those load unless settings say false, and `claude plugin disable` turns them off
     locally (probed 2026-10-19), so they are ordinary sources Scav can absorb."""
-    data = json.loads((claude / "plugins/installed_plugins.json").read_text())["plugins"]
+    try:
+        data = json.loads((claude / "plugins/installed_plugins.json").read_text())["plugins"]
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"Claude plugin registry unavailable: {e}", file=sys.stderr)
+        data = {}
     try:
         enabled = json.loads((claude / "settings.json").read_text()).get("enabledPlugins", {})
-    except FileNotFoundError:
+    except (OSError, ValueError, AttributeError):
         enabled = {}
+    data = data if isinstance(data, dict) else {}
+    enabled = enabled if isinstance(enabled, dict) else {}
     out = []
     for pid, entries in data.items():
         name = pid.split("@")[0]
@@ -298,7 +308,31 @@ def inventory(claude=CLAUDE, all_fetched=False):
             comps += scan_plugin(*p)
         except (AttributeError, TypeError, KeyError, ValueError, OSError, RecursionError) as e:  # one broken plugin can't hide the rest
             print(f"skipped {p[1]}: unreadable config ({e!r})", file=sys.stderr)
-    return comps + fetched
+    comps += fetched
+    counts = Counter(c["id"] for c in comps)
+    for c in comps:
+        if counts[c["id"]] > 1:
+            c["id"] = source_id(c)
+    return list({c["id"]: c for c in comps}.values())
+
+
+def source_id(c):
+    result = f"{c['kind']}:{c['pid']}:{c['name']}"
+    if c["pid"].startswith("github:"):
+        result += ":" + Path(c["path"]).relative_to(c["root"]).as_posix()
+    return result
+
+
+def resolve_ids(ids, comps):
+    aliases = {source_id(c): c["id"] for c in comps.values() if "pid" in c}
+    for c in comps.values():
+        if "plugin" not in c:
+            continue
+        legacy = f"{c['kind']}:{c['plugin']}:{c['name']}"
+        if legacy in ids and legacy not in comps:
+            raise SystemExit(f"ambiguous component {legacy}; use find to choose its exact source")
+    return {aliases.get(i, i) for i in ids}
+
 
 
 GITHUB = "github"  # ~/.scav/github/<owner>__<repo>: shallow clones made by `fetch`
@@ -451,7 +485,7 @@ def github_entries(need, limit=8):
     def row(repo, path, kind, cname, desc):
         rid = f"gh:{repo}:{path}" + ("" if kind == "skill" else f"#{kind}")  # one plugin.json can declare both
         if status(repo) and not any(r["id"] == rid for r in rows):
-            rows.append({"id": rid, "kind": kind, "plugin": repo, "name": cname, "desc": desc,
+            rows.append({"id": rid, "kind": kind, "plugin": repo, "pid": repo, "path": path, "name": cname, "desc": desc,
                          "tok": "-", "status": status(repo) + ("" if kind == "skill" else ", listing only")})
     for h in search("filename:SKILL.md", n=limit * 3):
         repo, path = h["repository"]["nameWithOwner"], h["path"]
@@ -496,6 +530,8 @@ def fetch(repo):
         cmd = ["git", "clone", "--depth", "1", f"https://github.com/{repo}.git", str(dest)]
     if subprocess.run(cmd).returncode:
         sys.exit(f"fetch failed: {repo}")
+    revision = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    print(f"{repo} @ {revision.stdout.strip()} ({dest})")
     for c in github_components():
         if c["pid"] == f"github:{repo}":
             print(f"{c['id']}\t{c['tok']}\t{c['path']}\t{c['desc'][:200]}")
@@ -692,7 +728,22 @@ def scale_tokens(comps):
             c["tok"] = max(1, round(c["tok"] * real / est)) if est else c["tok"]
 
 
-WORD = re.compile(r"[a-z][a-z0-9+#-]{3,}")
+WORD = re.compile(r"[^\W\d_][\w+#]*", re.UNICODE)
+SEARCH_ALIASES = {
+    "вычит": "proofread", "коррек": "proofread", "редакт": "edit",
+    "русск": "russian", "текст": "text", "докуме": "document",
+    "безопа": "security", "уязвим": "vulnerability", "проверь": "review",
+    "таблиц": "spreadsheet", "презент": "presentation", "поиск": "search",
+    "распоз": "ocr", "перево": "translation",
+}
+
+
+def search_terms(value):
+    words = {t for t in WORD.findall(value.casefold()) if len(t) >= 2} - STOP
+    terms = {t[:6] for t in words}
+    terms.update(english[:6] for prefix, english in SEARCH_ALIASES.items()
+                 if any(word.startswith(prefix) for word in words))
+    return terms
 STOP = set("this that with from have when what your into then they them will would should could about there "
            "their which while where using used also just like make sure need want each other only more some "
            "than very been were does done here".split())
@@ -778,6 +829,56 @@ def clear_generated(dest, manifest):
             shutil.rmtree(p)
         elif p.exists() or p.is_symlink():
             p.unlink()
+
+
+VERSION_FILES = (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json")
+
+
+def stage_versions(dest, stage):
+    metadata = []
+    for rel in VERSION_FILES:
+        if (dest / rel).is_file():
+            (stage / rel).parent.mkdir(exist_ok=True)
+            shutil.copy2(dest / rel, stage / rel)
+            metadata.append(rel)
+    bump_version(stage)
+    return metadata
+
+
+def recover_generation():
+    journal = STATE / "generation.json"
+    if not journal.exists():
+        return
+    tx = json.loads(journal.read_text())
+    dest, work = Path(tx["dest"]), Path(tx["work"])
+    if load_manifest().get("generation") != str(work):
+        for rel, existed in tx["paths"].items():
+            backup = work / "backup" / rel
+            if backup.exists() or backup.is_symlink():
+                clear_generated(dest, {"generated": [rel]})
+                os.replace(backup, dest / rel)
+            elif not existed:
+                clear_generated(dest, {"generated": [rel]})
+    journal.unlink()
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def publish_generation(dest, work, paths, manifest):
+    paths = {rel: (dest / rel).exists() or (dest / rel).is_symlink() for rel in paths}
+    journal = STATE / "generation.json"
+    write_atomic(journal, json.dumps({"dest": str(dest), "work": str(work), "paths": paths}))
+    try:
+        for rel, existed in paths.items():
+            live, staged, backup = dest / rel, work / "stage" / rel, work / "backup" / rel
+            if existed:
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(live, backup)
+            if staged.exists() or staged.is_symlink():
+                live.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged, live)
+        save_manifest({**manifest, "generation": str(work)})
+    finally:
+        recover_generation()
 
 
 def rewrite(text, root, renames):
@@ -882,23 +983,26 @@ def exclusive(fn):
 
 
 @exclusive
-def apply(selection_path, claude=CLAUDE, dest=None):
-    sel = json.loads(Path(selection_path).read_text())
+def apply(selection_path, claude=CLAUDE, dest=None, *, pins_override=None):
+    recover_generation()
+    sel = selection_path if isinstance(selection_path, dict) else json.loads(Path(selection_path).read_text())
     comps = {c["id"]: c for c in inventory(claude, all_fetched=True)}
-    pins = load_pins()
-    stale_pins = pins - comps.keys()  # e.g. the source plugin was uninstalled; warn, don't block
-    keep = set(sel.get("keep", [])) | (pins & comps.keys())
     prior = load_manifest()
-    # held before (or dropped as gone before), source since removed
-    gone = (keep - comps.keys()) & (set(prior.get("origin", {}).values()) | set(prior.get("gone", [])))
+    previous_sources = {value: key for key, value in prior.get("source_ids", {}).items()}
+    stable = lambda ids: {previous_sources.get(i, i) for i in ids}
+    pins = resolve_ids(stable(load_pins()) if pins_override is None else pins_override, comps)
+    stale_pins = pins - comps.keys()
+    keep = resolve_ids(stable(sel.get("keep", [])), comps) | (pins & comps.keys())
+    previously_held = stable(prior.get("origin", {}).values()) | set(prior.get("gone", []))
+    gone = (keep - comps.keys()) & previously_held
     keep -= gone
     missing = keep - comps.keys()
     if missing:
         sys.exit(f"unknown component ids: {sorted(missing)[:10]}")
-    dest = Path(dest) if dest else scav_source(claude)
+    dest = (Path(dest) if dest else scav_source(claude)).resolve()
     STATE.mkdir(exist_ok=True)
     # trials stay trials while kept unpinned; a selection that leaves one out drops it like any unpinned component
-    trial = ((set(prior.get("trial", [])) | set(sel.get("trial", []))) & keep) - pins
+    trial = (resolve_ids(stable(prior.get("trial", [])) | set(sel.get("trial", [])), comps) & keep) - pins
 
     chosen = [comps[i] for i in sorted(keep)]
     counts = Counter((c["kind"], c["name"].lower()) for c in chosen if c["kind"] in KINDS)
@@ -928,7 +1032,8 @@ def apply(selection_path, claude=CLAUDE, dest=None):
                             if exec_form:
                                 h["args"] = [rewrite(a, c["root"], {}) if isinstance(a, str) else a for a in h["args"]]
                     hooks.setdefault(event, []).append(g)
-            origin[f"hooks.json:{c['plugin']}"] = c["id"]
+            hook_source = c["pid"] if c["id"] == source_id(c) else c["plugin"]
+            origin[f"hooks.json:{hook_source}"] = c["id"]
     servers = {}
     for c in chosen:
         if c["kind"] == "mcp":
@@ -954,20 +1059,34 @@ def apply(selection_path, claude=CLAUDE, dest=None):
               if (dest / r).is_symlink()]
     if linked:  # apply deletes and writes under these; through a link that would reach outside Scav
         sys.exit(f"Scav output paths are symlinks: {linked}; replace them with plain dirs/files")
-    clear_generated(dest, prior)
-    save_manifest(
-        {"applied_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "dest": str(dest), "generated": generated,
-         "origin": origin, "trial": sorted(trial), "gone": sorted(gone),
-         # every source disabled since the last restore, so restore re-enables all of them, not just the latest
-         "disable": sorted(set(prior.get("disable", [])) | (set(sel.get("disable", [])) - already_off))})
-    for i, n in newname.items():
-        copy_component(comps[i], dest, n, renames)
-    if hooks:
-        (dest / "hooks").mkdir(exist_ok=True)
-        (dest / "hooks/hooks.json").write_text(json.dumps({"hooks": hooks}, indent=2))
-    if servers:
-        (dest / ".mcp.json").write_text(json.dumps({"mcpServers": servers}, indent=2))
-    bump_version(dest)
+    if prior.get("dest") and Path(prior["dest"]).resolve() != dest:
+        sys.exit("Scav already has a generation at another destination; restore it first")
+    work = Path(mkdtemp(prefix=".scav-", dir=dest.parent))
+    try:
+        stage = work / "stage"
+        stage.mkdir()
+        for i, n in newname.items():
+            copy_component(comps[i], stage, n, renames)
+            path = component_path({**comps[i], "path": str(stage / component_rel(comps[i]["kind"], n))})
+            if not path or not path.is_file():
+                raise OSError(f"staged component is missing: {i}")
+        if hooks:
+            (stage / "hooks").mkdir(exist_ok=True)
+            (stage / "hooks/hooks.json").write_text(json.dumps({"hooks": hooks}, indent=2))
+        if servers:
+            (stage / ".mcp.json").write_text(json.dumps({"mcpServers": servers}, indent=2))
+        metadata = stage_versions(dest, stage)
+        manifest = {"applied_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "dest": str(dest),
+                    "pins": sorted(pins), "generated": generated,
+                    "source_ids": {**{k: v for k, v in prior.get("source_ids", {}).items() if k in gone | stale_pins},
+                                   **{source_id(c): c["id"] for c in chosen}}, "origin": origin, "trial": sorted(trial), "gone": sorted(gone),
+                    "disable": sorted(set(prior.get("disable", [])) | (set(sel.get("disable", [])) - already_off))}
+        paths = {rel for rel in [*prior.get("generated", []), *generated, *metadata]
+                 if (dest / rel).parent.resolve().is_relative_to(dest)}
+        publish_generation(dest, work, sorted(paths), manifest)
+    finally:
+        if not (STATE / "generation.json").exists():
+            shutil.rmtree(work, ignore_errors=True)
     print(json.dumps({"ingested": len(origin), "hooks_from": [c["plugin"] for c in chosen if c["kind"] == "hook"],
                       "mcp": list(servers), "trial": sorted(trial),
                       "scav_always_on_tokens": sum(comps[i]["tok"] for i in keep if comps[i]["kind"] in KINDS),
@@ -1006,17 +1125,35 @@ def bump_version(dest):
 def restore():
     """Remove ingested components and re-enable the plugins Scav absorbed.
     Re-enables through the CLI rather than copying settings.pre-scav.json back, which would undo later settings edits."""
+    recover_generation()
     m = load_manifest()
     if not m:
         sys.exit("nothing to restore: no ~/.scav/manifest.json")
-    clear_generated(Path(m["dest"]), m)
-    bump_version(Path(m["dest"]))
-    failed = [pid for pid in m.get("disable", []) if subprocess.run(["claude", "plugin", "enable", pid]).returncode]
-    if failed:  # keep the manifest so a retry still knows what is disabled
-        save_manifest({**m, "generated": [], "origin": {}, "disable": failed})
-        sys.exit(f"ingested components removed, but could not re-enable {failed}; run restore again")
+    disabled = m.get("disable", [])
+    if not m.get("restored"):
+        failed = [pid for pid in disabled if subprocess.run(["claude", "plugin", "enable", pid]).returncode]
+        if failed:
+            save_manifest({**m, "disable": failed})
+            sys.exit(f"could not re-enable {failed}; kept the generated components, run restore again")
+        dest = Path(m["dest"]).resolve()
+        work = Path(mkdtemp(prefix=".scav-", dir=dest.parent))
+        try:
+            stage = work / "stage"
+            stage.mkdir()
+            metadata = stage_versions(dest, stage)
+            paths = [rel for rel in [*m.get("generated", []), *metadata]
+                     if (dest / rel).parent.resolve().is_relative_to(dest)]
+            m = {**m, "generated": [], "origin": {}, "disable": [], "trial": [], "restored": True}
+            publish_generation(dest, work, paths, m)
+        finally:
+            if not (STATE / "generation.json").exists():
+                shutil.rmtree(work, ignore_errors=True)
+    if "pins" in m:
+        sources = {legacy: qualified for qualified, legacy in m.get("source_ids", {}).items()}
+        write_atomic(STATE / PINS, json.dumps(sorted(sources.get(i, i) for i in m["pins"]), indent=2))
+    (STATE / "selection.json").unlink(missing_ok=True)
     (STATE / "manifest.json").unlink()
-    print(f"restored: ingested components removed, re-enabled {m.get('disable', [])}; "
+    print(f"restored: ingested components removed, re-enabled {disabled}; "
           f"full settings backup at {STATE / 'settings.pre-scav.json'}")
 
 
@@ -1024,19 +1161,27 @@ PINS = "pins.json"
 
 
 def load_pins():
+    manifest = load_manifest()
+    if "pins" in manifest:
+        return set(manifest["pins"])
     p = STATE / PINS
     return set(json.loads(p.read_text())) if p.exists() else set()
 
 
 def save_pins(pins):
     STATE.mkdir(exist_ok=True)
-    write_atomic(STATE / PINS, json.dumps(sorted(pins), indent=2))
+    manifest = load_manifest()
+    if manifest:
+        save_manifest({**manifest, "pins": sorted(pins)})
+    else:
+        write_atomic(STATE / PINS, json.dumps(sorted(pins), indent=2))
 
 
 def list_plugin(plugin, claude=CLAUDE):
     """One plugin's components, for matching a plain-language request. `plugin` is name or name@marketplace."""
     name = plugin.split("@")[0]
-    rows = [c for c in inventory(claude, all_fetched=True) if c["plugin"] == name]
+    rows = [c for c in inventory(claude, all_fetched=True)
+            if c["pid"] == plugin or ("@" not in plugin and c["plugin"] == name)]
     if not rows:
         sys.exit(f"{plugin} is not installed")
     for c in rows:
@@ -1047,21 +1192,20 @@ def list_plugin(plugin, claude=CLAUDE):
 def add(ids, disable, claude=CLAUDE, dest=None, trial=False):
     """Pin ids so every later apply keeps them, merge them into the current selection, and apply.
     With `trial`, nothing is pinned: the ids are marked as trials, and the next /scav run drops them if unused."""
-    known = {c["id"] for c in inventory(claude, all_fetched=True)}
-    unknown = [i for i in ids if i not in known]
+    recover_generation()
+    comps = {c["id"]: c for c in inventory(claude, all_fetched=True)}
+    ids = resolve_ids(ids, comps)
+    unknown = ids - comps.keys()
     if unknown:
-        sys.exit(f"unknown component ids: {unknown}")
-    if not trial:
-        save_pins(load_pins() | set(ids))
-    STATE.mkdir(exist_ok=True)
-    path = STATE / "selection.json"
-    sel = json.loads(path.read_text()) if path.exists() else {"keep": [], "disable": []}
-    sel["keep"] = sorted(set(sel.get("keep", [])) | set(ids))
-    sel["disable"] = sorted(set(sel.get("disable", [])) | set(disable))
-    if trial:
-        sel["trial"] = sorted(set(sel.get("trial", [])) | set(ids))
-    write_atomic(path, json.dumps(sel, indent=2))
-    apply(path, claude=claude, dest=dest)
+        sys.exit(f"unknown component ids: {sorted(unknown)}")
+    prior = load_manifest()
+    previous_sources = {value: key for key, value in prior.get("source_ids", {}).items()}
+    pins = {previous_sources.get(i, i) for i in load_pins()}
+    known_sources = {source_id(c) for c in comps.values()}
+    selected = {previous_sources.get(i, i) for i in prior.get("origin", {}).values()} & (comps.keys() | known_sources)
+    added = {source_id(comps[i]) for i in ids}
+    selection = {"keep": sorted(selected | added), "disable": disable, "trial": sorted(added) if trial else []}
+    apply(selection, claude=claude, dest=dest, pins_override=pins if trial else pins | added)
     for alias, i in load_manifest()["origin"].items():
         if i in ids:
             print(f"{i} loads as {alias.split('#')[0]}")
@@ -1069,7 +1213,10 @@ def add(ids, disable, claude=CLAUDE, dest=None, trial=False):
 
 @exclusive
 def unpin(ids):
-    save_pins(load_pins() - set(ids))
+    recover_generation()
+    manifest = load_manifest()
+    qualified = manifest.get("source_ids", {})
+    save_pins(load_pins() - {qualified.get(i, i) for i in ids})
     print(f"unpinned {ids}; they stay in Scav until the next /scav run drops them")
 
 
@@ -1089,37 +1236,265 @@ def catalog_entries(claude=CLAUDE):
         for p in plugins:
             pid = f"{p.get('name')}@{mkt}"
             if pid not in installed and p.get("name"):
-                rows.append({"id": f"plugin:{pid}", "kind": "plugin", "plugin": p["name"], "name": p["name"],
+                rows.append({"id": f"plugin:{pid}", "kind": "plugin", "plugin": p["name"], "pid": pid, "name": p["name"],
                              "desc": p.get("description", ""), "tok": "-", "status": "not installed"})
     return rows
 
 
-def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE):
-    """Rank local components (disabled plugins included) against a need, by the same keyword overlap profile uses.
-    shortcut: WORD skips words under 4 letters (pdf, sql, git); widen it if short needs come up empty."""
-    origin = set(load_manifest().get("origin", {}).values())
+def gemini_config():
+    return Path(os.environ.get("GEMINI_CLI_HOME") or HOME).expanduser() / ".gemini"
+
+
+def skill_roots(runtime, cwd, claude):
+    """Documented file roots. Extension and plugin caches are candidates, not an activation signal."""
+    gemini = gemini_config()
+    roots = {
+        "claude": [(claude / "skills", "claude:user")],
+        "codex": [(HOME / ".agents/skills", "agents:user"), (CODEX / "skills", "codex:user")],
+        "gemini": [(HOME / ".agents/skills", "agents:user"), (gemini / "skills", "gemini:user")],
+    }[runtime]
+    project = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+    folders = {"claude": (".claude",), "codex": (".agents",), "gemini": (".agents", ".gemini")}[runtime]
+    parents = (cwd,) if runtime == "gemini" else (cwd, *[p for p in cwd.parents if p.is_relative_to(project)])
+    roots.extend((p / folder / "skills", f"{folder[1:]}:workspace") for p in parents for folder in folders)
+    if runtime == "gemini":
+        roots.extend((p / "skills", f"gemini:extension:{p.name}") for p in sorted((gemini / "extensions").glob("*")))
+    if runtime == "codex":
+        roots.extend((p, f"codex:plugin:{p.parent.name}") for p in sorted((CODEX / "plugins/cache").glob("*/*/*")))
+    return roots
+
+
+def local_skills(runtime, cwd, claude, extra_roots=()):
+    rows = []
+    seen = set()
+    roots = skill_roots(runtime, cwd, claude) if runtime != "all" else [
+        item for target in RUNTIMES for item in skill_roots(target, cwd, claude)]
+    roots += [(Path(p), "extra") for p in extra_roots]
+    for root, source in roots:
+        cached = source.startswith(("codex:plugin:", "gemini:extension:"))
+        entries = [root]
+        if source.startswith("codex:plugin:"):
+            try:
+                decl = json.loads((root / ".codex-plugin/plugin.json").read_text())
+                custom = decl.get("skills")
+                entries = [root / custom] if isinstance(custom, str) else [root / "skills", root / "skills-src"]
+            except (OSError, ValueError, AttributeError):
+                entries = [root / "skills", root / "skills-src"]
+            entries = [p for p in entries if p.resolve().is_relative_to(root.resolve())]
+        for entry in entries:
+            files = [entry / "SKILL.md", *entry.glob("*/SKILL.md")]
+            for path in sorted(files):
+                try:
+                    if not path.is_file() or path.resolve() in seen:
+                        continue
+                    fm = frontmatter(path.read_text(errors="replace").lstrip("\ufeff"))
+                    name = fm.get("name") or path.parent.name
+                    if not fm.get("description"):
+                        continue
+                    seen.add(path.resolve())
+                except OSError:
+                    continue
+                rows.append({"id": f"file:{path.absolute()}", "pid": source, "kind": "skill",
+                             "plugin": source, "name": name, "path": str(path.absolute()),
+                             "desc": fm["description"], "tok": max(1, (len(name) + len(fm["description"])) // 4),
+                             "status": "candidate" if cached or source == "extra" else "local"})
+    return rows
+
+
+def component_path(c):
+    path = Path(c["path"]) if c.get("path") else None
+    if path and c["kind"] == "skill" and path.is_dir():
+        return skill_file(path)
+    return path
+
+
+def applied_component(manifest, alias, c):
+    dest = manifest.get("dest")
+    if not dest:
+        return None
+    if c["kind"] == "mcp":
+        rel = ".mcp.json"
+    elif c["kind"] == "hook":
+        rel = "hooks/hooks.json"
+    else:
+        rel = component_rel(c["kind"], alias.split(":", 1)[1].split("#", 1)[0])
+    path = Path(dest) / rel
+    if c["kind"] == "skill":
+        return skill_file(path)
+    return path if path.is_file() else None
+
+
+def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE, *,
+         runtime="claude", cwd=None, json_output=False, extra_roots=()):
+    manifest = load_manifest()
+    origin = {v: k for k, v in manifest.get("origin", {}).items()} if not (STATE / "generation.json").exists() else {}
     comps = inventory(claude, all_fetched=True)
     for c in comps:
-        c["status"] = ("in-scav" if c["id"] in origin else "on" if c["enabled"] else
-                       "fetched" if c["pid"].startswith("github:") else "off")
-    comps += catalog_entries(claude) if catalogs else []
+        previous = manifest.get("source_ids", {})
+        old_id = previous.get(source_id(c))
+        alias = origin.get(old_id) if old_id else None
+        if not alias and not previous:
+            alias = origin.get(c["id"]) or origin.get(source_id(c))
+        applied = applied_component(manifest, alias, c) if alias else None
+        c["status"] = ("in-scav" if applied else "fetched" if c["pid"].startswith("github:") else
+                       ("on" if c["enabled"] else "off") if runtime in ("claude", "all") else "candidate")
+        if applied:
+            c["alias"] = alias
+            c["applied_path"] = str(applied)
+    if runtime not in ("all", "claude"):
+        comps = [c for c in comps if c["kind"] == "skill"]
+    for c in comps:
+        c["id"] = source_id(c)
+    comps += local_skills(runtime, Path(cwd or Path.cwd()).resolve(), claude, extra_roots)
+    comps += catalog_entries(claude) if catalogs and runtime in ("all", "claude") else []
     if github:
         try:
-            comps += github_entries(need, limit)
+            comps += [c for c in github_entries(need, limit)
+                      if runtime in ("all", "claude") or c["kind"] == "skill"]
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             print(f"github search skipped: {e}", file=sys.stderr)
-    stems = lambda text: {t[:6] for t in set(WORD.findall(text.lower())) - STOP}  # accessible ~ accessibility
-    want = stems(need)
-    toks = [stems(c["name"].replace("-", " ") + " " + c["desc"]) for c in comps]
+    want = search_terms(need)
+    toks = [search_terms(c["name"].replace("-", " ") + " " + c["desc"]) for c in comps]
     df = Counter(t for ts in toks for t in ts & want)
-    # like keyword_scores, but a need word counts by its rarity across components: "review" alone says little
     for c, ts in zip(comps, toks):
-        c["kw"] = sum(math.log(1 + len(comps) / df[t]) for t in ts & want) / math.sqrt(len(ts) or 1)
-    hits = sorted((c for c in comps if c["kw"] > 0), key=lambda c: -c["kw"])[:limit]
+        name = c["name"].casefold()
+        exact = name == need.strip().casefold() or name.replace("-", " ") == need.strip().casefold()
+        c["kw"] = 20 * exact + sum(math.log(1 + len(comps) / df[t]) for t in ts & want) / (len(ts) or 1) ** 0.25
+    hits = sorted((c for c in comps if c["kw"] > 0),
+                  key=lambda c: (-c["kw"], c["status"] not in ("local", "on", "in-scav"), c["id"]))[:limit]
+    if json_output:
+        for c in hits:
+            path = component_path(c)
+            if path:
+                c["path"] = str(path)
+        keys = ("id", "kind", "name", "pid", "status", "path", "applied_path", "alias", "tok", "desc")
+        print(json.dumps([{k: c[k] for k in keys if k in c} for c in hits], ensure_ascii=False))
+        return
     if not hits:
         print(f"no component matches: {need}")
     for c in hits:
-        print(f"{c['id']}\t{c['plugin']}\t{c['status']}\t{c['tok']}\t{c['desc'][:200]}")
+        path = component_path(c)
+        desc = c["desc"][:200].replace("\t", " ").replace("\n", " ")
+        print(f"{c['id']}\t{c.get('plugin', c.get('pid'))}\t{c['status']}\t{c['tok']}\t{desc}\t{path or ''}")
+
+
+# ---------- portable skill installation ----------
+
+INSTALL_RECEIPT = ".scav-install.json"
+
+
+def install_root(runtime, scope, cwd, claude):
+    if scope == "user":
+        return {"claude": claude, "codex": HOME / ".agents", "gemini": gemini_config()}[runtime] / "skills"
+    return cwd / {"claude": ".claude", "codex": ".agents", "gemini": ".gemini"}[runtime] / "skills"
+
+
+def portable_name(name):
+    if len(name) > 64 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+        sys.exit(f"invalid portable skill name: {name!r}")
+    return name
+
+
+def check_fetched_revision(component, revision):
+    root, path = Path(component["root"]), Path(component["path"])
+    if not path.resolve().is_relative_to(root.resolve()):
+        sys.exit("fetched skill path leaves its checkout")
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    state = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--ignored=matching"],
+                           capture_output=True, text=True, check=True)
+    if head.stdout.strip() != revision or state.stdout.strip():
+        sys.exit("fetched checkout differs from the reviewed revision; inspect it again")
+
+
+@exclusive
+def install_skill(id_, runtime, scope, cwd, claude=CLAUDE, trial=False, extra_roots=(), revision=None):
+    cwd = Path(cwd).resolve()
+    root = install_root(runtime, scope, cwd, claude)
+    component = None
+    if id_ is None:
+        runner = Path(__file__).resolve()
+        source = runner.parent.parent
+        md = source / "skills-src/find-missing-skill/SKILL.md"
+        if not md.is_file():
+            md = source / "SKILL.md"
+        name = "find-missing-skill"
+        id_ = "scav:helper"
+    elif id_.startswith("file:"):
+        rows = local_skills("all", cwd, claude, extra_roots)
+        row = next((c for c in rows if c["id"] == id_), None)
+        if not row:
+            sys.exit("skill file was not found in the selected workspace or configured roots; run find first")
+        md, name = Path(row["path"]).resolve(), row["name"]
+        if md.is_relative_to((STATE / GITHUB).resolve()):
+            sys.exit("use the fetched skill ID and its reviewed revision for a GitHub checkout")
+    else:
+        comps = {c["id"]: c for c in inventory(claude, all_fetched=True)}
+        matched, = resolve_ids([id_], comps)
+        component = comps.get(matched)
+        if not component or component["kind"] != "skill":
+            sys.exit("choose an existing skill ID from find; only SKILL.md skills are portable")
+        name, md = component["name"], component_path(component)
+        id_ = source_id(component)
+    fetched = component and component["pid"].startswith("github:")
+    if fetched:
+        if not revision:
+            sys.exit("a fetched GitHub skill requires the reviewed commit with --revision")
+        check_fetched_revision(component, revision)
+    elif revision:
+        sys.exit("--revision applies to fetched GitHub skills")
+    name = portable_name(name)
+    if not md or not md.is_file():
+        sys.exit(f"skill source is missing: {id_}")
+    target = root / name
+    if target.exists() or target.is_symlink():
+        sys.exit(f"skill already exists: {target}")
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".scav-", dir=root.parent) as tmp:
+        stage = Path(tmp)
+        local = stage / "skills" / name
+        if id_ == "scav:helper":
+            (local / "scripts").mkdir(parents=True)
+            shutil.copy2(md, local / "SKILL.md")
+            shutil.copy2(runner, local / "scripts/scav.py")
+        else:
+            if any(path.is_symlink() for path in md.parent.rglob("*")):
+                sys.exit("portable skill contains symlinks; choose a self-contained source directory")
+            if component:
+                copy_component(component, stage, name, {})
+            else:
+                shutil.copytree(md.parent, local, ignore=shutil.ignore_patterns(".git", "node_modules"))
+            main = skill_file(local)
+            if not main:
+                sys.exit("staged skill is missing SKILL.md")
+            if main.name != "SKILL.md" and not (local / "SKILL.md").exists():
+                main.rename(local / "SKILL.md")
+        if fetched:
+            check_fetched_revision(component, revision)
+        receipt = {"source": id_, "runtime": runtime, "trial": trial}
+        if revision:
+            receipt["revision"] = revision
+        (local / INSTALL_RECEIPT).write_text(json.dumps(receipt, indent=2))
+        if target.exists() or target.is_symlink():
+            sys.exit(f"skill already exists: {target}")
+        os.rename(local, target)
+    print(target / "SKILL.md")
+
+
+@exclusive
+def remove_skill(name, runtime, scope, cwd, claude=CLAUDE):
+    root = install_root(runtime, scope, Path(cwd).resolve(), claude)
+    target = root / portable_name(name)
+    try:
+        if target.is_symlink() or (target / INSTALL_RECEIPT).is_symlink():
+            raise ValueError
+        receipt = json.loads((target / INSTALL_RECEIPT).read_text())
+        if receipt["runtime"] != runtime:
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit(f"skill is not managed by Scav for {runtime}: {target}")
+    with TemporaryDirectory(prefix=".scav-", dir=root.parent) as tmp:
+        os.rename(target, Path(tmp) / name)
+    print(f"removed {target}")
 
 
 # ---------- eval ----------
@@ -1646,19 +2021,52 @@ def hook_report(c, tasks, comps):
     return {**out, "shared_with": shared} if shared else out
 
 
+SYNTHETIC_CALIBRATION = (
+    "Rewrite this vague bug report as a reproducible issue: sometimes export shows no rows after changing filters.",
+    "Explain with an example how to distinguish an empty data set from a failed calculation.",
+    "Draft a short message asking a colleague to verify whether an invoice contains the wrong date.",
+    "Compare two ways to organize a checklist that three teammates edit independently.",
+    "Give a concrete example of checking whether a summary preserves important numbers.",
+    "Explain how to record what was tested and what remains uncertain after a software change.",
+)
+
+
+def explicit_cases(path):
+    if path is None:
+        return None
+    prompts = json.loads(Path(path).read_text())
+    if not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts):
+        sys.exit("case file must be a non-empty JSON list of prompt strings")
+    return list(dict.fromkeys(prompts))
+
+
+def synthetic_cases(component):
+    subject = component["name"].replace("-", " ")
+    return [
+        f"Give a worked example of {subject} with invented input. Include the input, result, and how to verify it.",
+        f"Demonstrate {subject} on a small fictional project where the initial output has an error. Explain the correction.",
+        f"For {subject}, show how you would handle an incomplete example and state what can be verified.",
+        f"Prepare a practical checklist for {subject}, then apply it to a concrete synthetic example.",
+    ]
+
+
 def eval_components(ids, budget, model=None, judge=None, runs=1, limit=6, days=365, dry=False, calibrate=False,
-                    run_servers=False, claude=CLAUDE):
+                    run_servers=False, claude=CLAUDE, *, from_history=False, cases_file=None):
     SPEND.update(usd=0.0, cap=budget)  # before anything screens a prompt
     comps = {c["id"]: c for c in inventory(claude)}
     origin = load_manifest().get("origin", {})
     run = time.strftime("%Y-%m-%dT%H-%M-%S") + f"-{os.getpid()}"  # two evals in one second get their own dirs
     out_dir = STATE / "evals" / run
-    tasks, (_, prompts) = fired_tasks(days, claude), usage(days, claude)
+    if from_history and (dry or cases_file):
+        sys.exit("use --dry-run with synthetic prompts or --cases-file; --from-history is for a live eval")
+    examples = explicit_cases(cases_file)
+    tasks, prompts = (fired_tasks(days, claude), usage(days, claude)[1]) if from_history else ({}, [])
     if calibrate:
-        ids = ids or [f"control:{k}" for k in CONTROLS]  # a subset, e.g. to finish one control
+        ids = ids or [f"control:{k}" for k in CONTROLS]
         comps.update({f"control:{k}": control_component(k, out_dir / "controls") for k in CONTROLS})
-        fixed = [{"prompt": t, "source": "cal"} for t in calibration_prompts(prompts, limit)]
-    ids = ids or sorted(set(origin.values()))  # default: everything Scav holds
+        calibration_input = calibration_prompts(prompts, limit) if from_history else (examples or SYNTHETIC_CALIBRATION)
+        fixed = [{"prompt": t, "source": "cal"} for t in calibration_input[:limit]]
+    ids = sorted(resolve_ids(ids or set(origin.values()), comps))
     unknown = [i for i in ids if i not in comps]
     if unknown:
         sys.exit(f"unknown component ids: {unknown}")
@@ -1668,7 +2076,7 @@ def eval_components(ids, budget, model=None, judge=None, runs=1, limit=6, days=3
         groups.setdefault(f"{comps[i]['kind']}:{comps[i]['name']}", []).append(comps[i])
     placebo = control_component("placebo", out_dir / "controls")
     placebo_runs = runs * (2 if "control:placebo" in ids else 1)  # judged against itself needs twice the runs
-    rows, notes, baselines, hooks = [], {}, {}, {}
+    rows, notes, baselines, hooks, preview = [], {}, {}, {}, {}
 
     def run_alone(c, cases, work, n):
         """`claude plugin eval` with c as the only plugin: (result or None, note). A skill or agent runs with no
@@ -1718,16 +2126,26 @@ def eval_components(ids, budget, model=None, judge=None, runs=1, limit=6, days=3
                                   "the model call all its tools, including ones that write or send, on your past prompts")
             continue
         screen = (lambda t: answerable(t, tools=members[0]["desc"])) if members[0]["kind"] == "mcp" else None
-        cases, skipped = (fixed, 0) if calibrate else build_cases(members[0], keys, tasks, prompts, limit, screen)
+        if calibrate:
+            cases, skipped = fixed, 0
+        elif from_history:
+            cases, skipped = build_cases(members[0], keys, tasks, prompts, limit, screen)
+        else:
+            samples = examples or synthetic_cases(members[0])
+            cases, skipped = [{"prompt": t, "source": "file" if examples else "synthetic"} for t in samples[:limit]], 0
         explicit = any(t.get("slash") for k in keys for t in tasks.get(k, []))
         for c in members:
             if not cases:
                 notes[c["id"]] = f"unevaluated: no usable cases ({skipped} fired tasks need local context)"
                 continue
+            if dry:
+                preview[c["id"]] = cases
+                run_alone(c, cases, out_dir / c["id"].replace(":", "__").replace("/", "_"), runs)
+                continue
             src = Counter(x["source"] for x in cases)
             notes[c["id"]] = f"{len(cases)} cases {dict(src)}, {skipped} fired tasks skipped as context-dependent"
             if c["kind"] == "mcp":  # no placebo server exists, so its baseline is the same eval's no-server arm
-                res, note = run_alone(c, cases, out_dir / c["id"].replace(":", "__"), runs)
+                res, note = run_alone(c, cases, out_dir / c["id"].replace(":", "__").replace("/", "_"), runs)
                 if res is None:
                     notes[c["id"]] += note
                     continue
@@ -1744,7 +2162,7 @@ def eval_components(ids, budget, model=None, judge=None, runs=1, limit=6, days=3
                         placebo, cases, out_dir / f"placebo-{len(baselines)}", n))
                 base, note = baselines[ckey]
                 res, note2 = (base, "") if c["id"] == "control:placebo" else \
-                    run_alone(c, cases, out_dir / c["id"].replace(":", "__"), runs)
+                    run_alone(c, cases, out_dir / c["id"].replace(":", "__").replace("/", "_"), runs)
                 if res is None or base is None:
                     notes[c["id"]] += note2 or note or ("" if dry else "; placebo did not run")
                     continue
@@ -1761,7 +2179,7 @@ def eval_components(ids, budget, model=None, judge=None, runs=1, limit=6, days=3
     v = verdicts(hist, load_pins())
     ok, why = calibration(hist, model or "default", judge or "haiku")
     print(json.dumps({"run": run, "dir": str(out_dir), "spent_usd": round(SPEND["usd"], 4),
-                      "calibration": {"ok": ok, "detail": why}, "notes": notes,
+                      "calibration": {"ok": ok, "detail": why}, "notes": notes, "cases": preview,
                       "fired": {r["id"]: r["fired"] for r in rows},
                       "verdicts": {i: v[i] for i in ids if i in v}, "hooks": hooks}, indent=2))
 
@@ -1781,7 +2199,23 @@ def main():
     f.add_argument("need")
     f.add_argument("--limit", type=int, default=5)
     f.add_argument("--catalogs", action="store_true", help="also search known marketplaces' uninstalled plugins")
-    f.add_argument("--github", action="store_true", help="also search GitHub for SKILL.md files and MCP/hook plugins (read-only, via gh)")
+    f.add_argument("--github", action="store_true", help="also search GitHub (read-only, via gh)")
+    f.add_argument("--runtime", choices=(*RUNTIMES, "all"), default="all")
+    f.add_argument("--cwd", type=Path, default=Path.cwd())
+    f.add_argument("--root", type=Path, action="append", default=[], help="additional skill root")
+    f.add_argument("--json", action="store_true", help="include qualified IDs, paths and source metadata")
+    for command in ("install-helper", "install-skill", "remove-skill"):
+        portable = sub.add_parser(command)
+        portable.add_argument("--runtime", required=True, choices=RUNTIMES)
+        portable.add_argument("--scope", choices=("user", "workspace"), default="user")
+        portable.add_argument("--cwd", type=Path, default=Path.cwd())
+        if command == "install-skill":
+            portable.add_argument("id")
+            portable.add_argument("--trial", action="store_true", help="label the copy as a trial for explicit removal")
+            portable.add_argument("--root", type=Path, action="append", default=[])
+            portable.add_argument("--revision", help="reviewed commit ID for a fetched GitHub skill")
+        if command == "remove-skill":
+            portable.add_argument("name")
     sub.add_parser("fetch", help="shallow-clone a GitHub repo so its skills can be trial-added").add_argument("repo")
     sub.add_parser("unpin").add_argument("ids", nargs="+")
     e = sub.add_parser("eval", help="score components against vanilla Claude via `claude plugin eval`")
@@ -1792,16 +2226,25 @@ def main():
     e.add_argument("--runs", type=int, default=1, help="runs per case per arm (later runs pool per prompt)")
     e.add_argument("--cases", type=int, default=6, help="max cases per component")
     e.add_argument("--days", type=int, default=365)
-    e.add_argument("--dry-run", action="store_true", help="write the cases, run no evals (uncached prompts are still screened by a model call)")
+    e.add_argument("--dry-run", action="store_true", help="preview the prompts without reading chats or calling models")
+    source = e.add_mutually_exclusive_group()
+    source.add_argument("--from-history", action="store_true", help="opt in to using local conversation history in a live eval")
+    source.add_argument("--cases-file", type=Path, help="JSON file containing explicitly selected prompts")
     e.add_argument("--calibrate", action="store_true", help="run the placebo/saboteur/partial controls instead (each vs the placebo)")
     e.add_argument("--run-servers", action="store_true", help="evaluate MCP servers: starts each one's real server, as you")
     args = ap.parse_args()
-    {"profile": lambda: profile(args.days), "apply": lambda: apply(args.selection), "restore": restore,
+    {"install-helper": lambda: install_skill(None, args.runtime, args.scope, args.cwd),
+     "install-skill": lambda: install_skill(args.id, args.runtime, args.scope, args.cwd,
+                                          trial=args.trial, extra_roots=args.root, revision=args.revision),
+     "remove-skill": lambda: remove_skill(args.name, args.runtime, args.scope, args.cwd),
+     "profile": lambda: profile(args.days), "apply": lambda: apply(args.selection), "restore": restore,
      "list": lambda: list_plugin(args.plugin), "add": lambda: add(args.ids, args.disable, trial=args.trial),
-     "find": lambda: find(args.need, args.limit, args.catalogs, args.github), "fetch": lambda: fetch(args.repo),
+     "find": lambda: find(args.need, args.limit, args.catalogs, args.github, runtime=args.runtime,
+                          cwd=args.cwd, json_output=args.json, extra_roots=args.root), "fetch": lambda: exclusive(fetch)(args.repo),
      "unpin": lambda: unpin(args.ids),
      "eval": lambda: eval_components(args.component, args.max_cost_usd, args.model, args.judge_model, args.runs,
-                                     args.cases, args.days, args.dry_run, args.calibrate, args.run_servers)}[args.cmd]()
+                                     args.cases, args.days, args.dry_run, args.calibrate, args.run_servers,
+                                     from_history=args.from_history, cases_file=args.cases_file)}[args.cmd]()
 
 
 if __name__ == "__main__":
