@@ -278,6 +278,12 @@ def git_repo(path):
     return run_git("rev-parse", "HEAD").strip()
 
 
+def test_fixture_recognizes_linux_absolute_paths_without_matching_urls():
+    assert scav.ABS_PATH_RE.findall(
+        "In `/tmp/scav/repo`, /srv/scav/repo, or https://example.com/tmp/scav/repo"
+    ) == ["/tmp/scav/repo", "/srv/scav/repo"]
+
+
 def test_fixture_inlines_named_commit_diff_and_ignores_hex_words(tmp_path):
     repo = tmp_path / "repo"
     sha = git_repo(repo)

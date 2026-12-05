@@ -1653,7 +1653,7 @@ CTX_RE = re.compile(r"(?:^|[\s`(\[])~?/[\w.-]+/|\b(?:this|my|the|our|that) (?:re
 # ("at commit X"), whose own diff is the wrong context.
 RANGE_RE = re.compile(r"\b([0-9a-f]{7,40})\.{2,3}([0-9a-f]{7,40})\b")
 REVIEW_COMMIT_RE = re.compile(r"\breview(?:ing)?\s+(?:the\s+)?commit\s+([0-9a-f]{7,40})\b", re.I)
-ABS_PATH_RE = re.compile(r"(?:~|/Users|/home|/private)/[\w./@-]+")
+ABS_PATH_RE = re.compile(r"""(?:^|[\s`"'([{=])((?:~/|/)[\w.@-][\w./@-]*)""")
 FIXTURE_CAP = 40000  # chars; a bigger diff would crowd out the task
 # Same line in both arms and names no component: it stands in for the user's CLAUDE.md, which asks for skill use.
 # Without it the sandboxed model almost never reaches for a skill (0 of 13 runs fired, 2026-10-15).
