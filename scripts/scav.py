@@ -761,7 +761,8 @@ def keyword_scores(comps, prompts):
 def profile(days):
     STATE.mkdir(exist_ok=True)
     comps = inventory()
-    origin = load_manifest().get("origin", {})
+    manifest = load_manifest()
+    origin = manifest.get("origin", {})
     uses, prompts = usage(days)
     keyword_scores(comps, prompts)
     scale_tokens(comps)
@@ -787,7 +788,8 @@ def profile(days):
                "always_on_tokens_enabled": sum(c["tok"] for c in comps if c["enabled"] and c["kind"] in KINDS),
                "top_uses": dict([u for u in uses.most_common() if not u[0].startswith("hook:")][:40]),
                # shortcut: uses cover the whole --days window, not just the time since the trial add
-               "trials": {c["id"]: c["uses"] for c in comps if c["id"] in load_manifest().get("trial", [])},
+               "trials": {c["id"]: max(c["uses"], int(source_id(c) in manifest.get("trial_used", [])))
+                          for c in comps if c["id"] in manifest.get("trial", [])},
                "codex_skills_without_plugin": {k: v for k, v in uses.most_common()
                                                if k.startswith("codex:") and k[6:] not in names and v >= 3}}
     (STATE / "profile.json").write_text(json.dumps(summary, indent=2))
@@ -1005,6 +1007,7 @@ def apply(selection_path, claude=CLAUDE, dest=None, *, pins_override=None):
     trial = (resolve_ids(stable(prior.get("trial", [])) | set(sel.get("trial", [])), comps) & keep) - pins
 
     chosen = [comps[i] for i in sorted(keep)]
+    trial_sources = {source_id(comps[i]) for i in trial}
     counts = Counter((c["kind"], c["name"].lower()) for c in chosen if c["kind"] in KINDS)
     prefixed = lambda c: counts[(c["kind"], c["name"].lower())] > 1 or c["name"].lower() in RESERVED
     newname = {c["id"]: f"{c['plugin']}-{c['name']}" if prefixed(c) else c["name"] for c in chosen if c["kind"] in KINDS}
@@ -1080,6 +1083,7 @@ def apply(selection_path, claude=CLAUDE, dest=None, *, pins_override=None):
                     "pins": sorted(pins), "generated": generated,
                     "source_ids": {**{k: v for k, v in prior.get("source_ids", {}).items() if k in gone | stale_pins},
                                    **{source_id(c): c["id"] for c in chosen}}, "origin": origin, "trial": sorted(trial), "gone": sorted(gone),
+                    "trial_used": sorted(trial_sources & set(prior.get("trial_used", []))),
                     "disable": sorted(set(prior.get("disable", [])) | (set(sel.get("disable", [])) - already_off))}
         paths = {rel for rel in [*prior.get("generated", []), *generated, *metadata]
                  if (dest / rel).parent.resolve().is_relative_to(dest)}
@@ -1143,7 +1147,7 @@ def restore():
             metadata = stage_versions(dest, stage)
             paths = [rel for rel in [*m.get("generated", []), *metadata]
                      if (dest / rel).parent.resolve().is_relative_to(dest)]
-            m = {**m, "generated": [], "origin": {}, "disable": [], "trial": [], "restored": True}
+            m = {**m, "generated": [], "origin": {}, "disable": [], "trial": [], "trial_used": [], "restored": True}
             publish_generation(dest, work, paths, m)
         finally:
             if not (STATE / "generation.json").exists():
@@ -1324,8 +1328,31 @@ def applied_component(manifest, alias, c):
     return path if path.is_file() else None
 
 
+def find_action(c, runtime, confirmed):
+    status = c["status"]
+    if status.startswith("github"):
+        if c["kind"] == "skill":
+            return "not_installed", "request_fetch", "Show the repository and path, then get approval to fetch."
+        return "not_installed", "review_integration", "Review the integration in its intended client."
+    if status == "fetched":
+        return "not_installed", "review_install", "Review the exact revision and scripts, then get installation approval."
+    if status == "not installed":
+        return "not_installed", "review_plugin", "Review the whole Claude plugin and get installation approval."
+    if confirmed:
+        return "confirmed", "invoke", "Invoke the exact skill or component confirmed in the current catalog."
+    if status == "candidate" and c.get("pid", "").startswith(f"{runtime}:"):
+        return "unverified", "check_catalog", "Check whether this plugin or extension exposes the skill in the current catalog."
+    if status in ("candidate", "off") or (status == "in-scav" and runtime in ("codex", "gemini")):
+        if c["kind"] == "skill":
+            return "elsewhere", "review_import", "Check the current catalog. If absent, offer an import into the requested client and scope."
+        return "elsewhere", "review_integration", "Review the component in Claude Code."
+    if runtime == "gemini" and status == "local":
+        return "unverified", "reload_catalog", "If absent from the catalog, reload Gemini skills and check the list again."
+    return "unverified", "check_catalog", "Check the current client's catalog before reporting availability."
+
+
 def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE, *,
-         runtime="claude", cwd=None, json_output=False, extra_roots=()):
+         runtime="claude", cwd=None, json_output=False, extra_roots=(), active=()):
     manifest = load_manifest()
     origin = {v: k for k, v in manifest.get("origin", {}).items()} if not (STATE / "generation.json").exists() else {}
     comps = inventory(claude, all_fetched=True)
@@ -1354,28 +1381,51 @@ def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE, *,
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             print(f"github search skipped: {e}", file=sys.stderr)
     want = search_terms(need)
-    toks = [search_terms(c["name"].replace("-", " ") + " " + c["desc"]) for c in comps]
+    query_words = {word: search_terms(word) for word in sorted(set(WORD.findall(need.casefold())))}
+    active_paths = {Path(key).resolve() for key in active if Path(key).is_absolute()}
+    active_ids = set(active)
+    toks = [search_terms(c["name"] + " " + c["desc"]) for c in comps]
     df = Counter(t for ts in toks for t in ts & want)
     for c, ts in zip(comps, toks):
         name = c["name"].casefold()
         exact = name == need.strip().casefold() or name.replace("-", " ") == need.strip().casefold()
         c["kw"] = 20 * exact + sum(math.log(1 + len(comps) / df[t]) for t in ts & want) / (len(ts) or 1) ** 0.25
-    hits = sorted((c for c in comps if c["kw"] > 0),
-                  key=lambda c: (-c["kw"], c["status"] not in ("local", "on", "in-scav"), c["id"]))[:limit]
+        path = component_path(c)
+        if path:
+            c["path"] = str(path)
+        # Shared hook/MCP config paths cannot confirm one named integration.
+        paths = (path, Path(c["applied_path"]) if "applied_path" in c else None)
+        confirmed_path = c["kind"] == "skill" and any(p and p.is_absolute() and p.resolve() in active_paths for p in paths)
+        c["availability"], c["action"], c["next_action"] = find_action(c, runtime, c["id"] in active_ids or confirmed_path)
+        name_terms, desc_terms = search_terms(name), search_terms(c["desc"])
+        c["reason"] = {"exact_name": exact,
+                       "name_terms": [word for word, terms in query_words.items() if terms & name_terms],
+                       "description_terms": [word for word, terms in query_words.items() if terms & desc_terms]}
+    ranked = sorted((c for c in comps if c["kw"] > 0),
+                    key=lambda c: (-c["kw"], c["availability"] != "confirmed",
+                                   c["status"] not in ("local", "on", "in-scav"), c["id"]))
+    hits = ranked[:limit]
+    sources = {}
+    for c in comps:
+        sources.setdefault((c["kind"], c["name"].casefold()), []).append(c)
+    keys = ("id", "kind", "name", "pid", "status", "path", "applied_path", "alias", "tok", "desc",
+            "availability", "action", "next_action", "reason")
+    alternatives_keys = ("id", "pid", "status", "path", "availability", "action", "desc")
+    for c in hits:
+        c["alternatives"] = [{k: other[k] for k in alternatives_keys if k in other}
+                             for other in sources[(c["kind"], c["name"].casefold())] if other["id"] != c["id"]]
     if json_output:
-        for c in hits:
-            path = component_path(c)
-            if path:
-                c["path"] = str(path)
-        keys = ("id", "kind", "name", "pid", "status", "path", "applied_path", "alias", "tok", "desc")
-        print(json.dumps([{k: c[k] for k in keys if k in c} for c in hits], ensure_ascii=False))
+        print(json.dumps([{k: c[k] for k in (*keys, "alternatives") if k in c} for c in hits], ensure_ascii=False))
         return
     if not hits:
         print(f"no component matches: {need}")
     for c in hits:
-        path = component_path(c)
         desc = c["desc"][:200].replace("\t", " ").replace("\n", " ")
-        print(f"{c['id']}\t{c.get('plugin', c.get('pid'))}\t{c['status']}\t{c['tok']}\t{desc}\t{path or ''}")
+        words = dict.fromkeys(c["reason"]["name_terms"] + c["reason"]["description_terms"])
+        reason = "exact name" if c["reason"]["exact_name"] else ", ".join(words)
+        alternatives = ", ".join(other["id"] for other in c["alternatives"])
+        print("\t".join((c["id"], c.get("plugin", c.get("pid", "")), c["status"], str(c["tok"]), desc,
+                         c.get("path") or "", reason, c["availability"], c["next_action"], alternatives)))
 
 
 # ---------- portable skill installation ----------
@@ -1480,21 +1530,104 @@ def install_skill(id_, runtime, scope, cwd, claude=CLAUDE, trial=False, extra_ro
     print(target / "SKILL.md")
 
 
+def install_receipt(target, runtime):
+    path = target / INSTALL_RECEIPT
+    try:
+        if target.is_symlink() or path.is_symlink():
+            return None
+        receipt = json.loads(path.read_text())
+        if receipt["runtime"] == runtime and isinstance(receipt["source"], str):
+            return receipt
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 @exclusive
 def remove_skill(name, runtime, scope, cwd, claude=CLAUDE):
     root = install_root(runtime, scope, Path(cwd).resolve(), claude)
     target = root / portable_name(name)
-    try:
-        if target.is_symlink() or (target / INSTALL_RECEIPT).is_symlink():
-            raise ValueError
-        receipt = json.loads((target / INSTALL_RECEIPT).read_text())
-        if receipt["runtime"] != runtime:
-            raise ValueError
-    except (OSError, ValueError, KeyError, TypeError):
+    if not install_receipt(target, runtime):
         sys.exit(f"skill is not managed by Scav for {runtime}: {target}")
     with TemporaryDirectory(prefix=".scav-", dir=root.parent) as tmp:
         os.rename(target, Path(tmp) / name)
     print(f"removed {target}")
+
+
+def plugin_trials(manifest):
+    sources = {i: qualified for qualified, i in manifest.get("source_ids", {}).items()}
+    aliases = {i: alias for alias, i in manifest.get("origin", {}).items()}
+    marks = set(manifest.get("trial_used", []))
+    for internal in sorted(manifest.get("trial", [])):
+        id_ = sources.get(internal, internal)
+        alias = aliases.get(internal)
+        path = applied_component(manifest, alias, {"kind": internal.split(":", 1)[0]}) if alias else None
+        yield {"id": id_, "source": id_, "name": alias or id_, "runtime": "claude",
+               "scope": "plugin", "path": str(path) if path else None, "used": id_ in marks}
+
+
+def trials(runtime="all", scope=None, cwd=None, claude=CLAUDE, json_output=False):
+    cwd = Path(cwd or Path.cwd()).resolve()
+    entries = []
+    for client in RUNTIMES if runtime == "all" else (runtime,):
+        for area in ("user", "workspace"):
+            if scope not in (None, area):
+                continue
+            for target in sorted(install_root(client, area, cwd, claude).glob("*")):
+                receipt = install_receipt(target, client)
+                if receipt and receipt.get("trial"):
+                    path = skill_file(target)
+                    entries.append({"id": target.name, "name": target.name, "source": receipt["source"],
+                                    "runtime": client, "scope": area, "path": str(path) if path else None,
+                                    "used": bool(receipt.get("used")),
+                                    **({"revision": receipt["revision"]} if receipt.get("revision") else {})})
+    if runtime in ("all", "claude") and scope in (None, "plugin") and not (STATE / "generation.json").exists():
+        entries.extend(plugin_trials(load_manifest()))
+    if json_output:
+        print(json.dumps(entries, ensure_ascii=False))
+        return
+    if not entries:
+        print("No Scav trials in the selected scope.")
+    for row in entries:
+        print("\t".join((row["id"], row["runtime"], row["scope"], "used" if row["used"] else "unmarked",
+                         row["source"], row["path"] or "missing", row.get("revision", ""))))
+
+
+@exclusive
+def update_trial(action, name, runtime, scope, cwd, claude=CLAUDE):
+    if scope == "plugin":
+        if runtime != "claude":
+            sys.exit("plugin scope is available for Claude only")
+        recover_generation()
+        m = load_manifest()
+        row = next((r for r in plugin_trials(m) if name in (r["id"], r["name"])), None)
+        if not row:
+            sys.exit(f"not a trial: {name}")
+        id_ = row["id"]
+        internal = m.get("source_ids", {}).get(id_, id_)
+        marks = set(m.get("trial_used", []))
+        if action == "remove-trial":
+            previous = {i: qualified for qualified, i in m.get("source_ids", {}).items()}
+            retained = {previous.get(i, i) for i in set(m["origin"].values()) - {internal}}
+            available = {i for c in inventory(claude, all_fetched=True) for i in (c["id"], source_id(c))}
+            if retained - available:
+                sys.exit("another generated component has no source; restore or repair it before removing this trial")
+            apply({"keep": sorted(retained)}, claude=claude, dest=m["dest"])
+        elif action == "mark-used":
+            save_manifest({**m, "trial_used": sorted(marks | {id_})})
+        else:
+            save_manifest({**m, "trial": sorted(set(m["trial"]) - {internal}), "trial_used": sorted(marks - {id_}),
+                           "pins": sorted(load_pins() | {internal})})
+    else:
+        target = install_root(runtime, scope, Path(cwd).resolve(), claude) / portable_name(name)
+        receipt = install_receipt(target, runtime)
+        if not receipt or not receipt.get("trial"):
+            sys.exit(f"not a trial: {target}")
+        if action == "remove-trial":
+            return remove_skill(name, runtime, scope, cwd, claude=claude)
+        else:
+            change = {"used": True} if action == "mark-used" else {"trial": False}
+            write_atomic(target / INSTALL_RECEIPT, json.dumps({**receipt, **change}, indent=2))
+    print(f"{action}: {name}")
 
 
 # ---------- eval ----------
@@ -2204,6 +2337,8 @@ def main():
     f.add_argument("--cwd", type=Path, default=Path.cwd())
     f.add_argument("--root", type=Path, action="append", default=[], help="additional skill root")
     f.add_argument("--json", action="store_true", help="include qualified IDs, paths and source metadata")
+    f.add_argument("--active", action="append", default=[], metavar="ID_OR_PATH",
+                   help="exact skill path or component ID already confirmed in the current client catalog")
     for command in ("install-helper", "install-skill", "remove-skill"):
         portable = sub.add_parser(command)
         portable.add_argument("--runtime", required=True, choices=RUNTIMES)
@@ -2216,6 +2351,17 @@ def main():
             portable.add_argument("--revision", help="reviewed commit ID for a fetched GitHub skill")
         if command == "remove-skill":
             portable.add_argument("name")
+    trial_list = sub.add_parser("trials", help="list Scav-managed trials and explicit usage marks")
+    trial_list.add_argument("--runtime", choices=(*RUNTIMES, "all"), default="all")
+    trial_list.add_argument("--scope", choices=("user", "workspace", "plugin"))
+    trial_list.add_argument("--cwd", type=Path, default=Path.cwd())
+    trial_list.add_argument("--json", action="store_true")
+    for action in ("mark-used", "keep-trial", "remove-trial"):
+        trial_command = sub.add_parser(action)
+        trial_command.add_argument("name", metavar="NAME_OR_PLUGIN_ID")
+        trial_command.add_argument("--runtime", required=True, choices=RUNTIMES)
+        trial_command.add_argument("--scope", choices=("user", "workspace", "plugin"), default="user")
+        trial_command.add_argument("--cwd", type=Path, default=Path.cwd())
     sub.add_parser("fetch", help="shallow-clone a GitHub repo so its skills can be trial-added").add_argument("repo")
     sub.add_parser("unpin").add_argument("ids", nargs="+")
     e = sub.add_parser("eval", help="score components against vanilla Claude via `claude plugin eval`")
@@ -2233,14 +2379,17 @@ def main():
     e.add_argument("--calibrate", action="store_true", help="run the placebo/saboteur/partial controls instead (each vs the placebo)")
     e.add_argument("--run-servers", action="store_true", help="evaluate MCP servers: starts each one's real server, as you")
     args = ap.parse_args()
-    {"install-helper": lambda: install_skill(None, args.runtime, args.scope, args.cwd),
+    {"trials": lambda: trials(args.runtime, args.scope, args.cwd, json_output=args.json),
+     **{action: lambda: update_trial(args.cmd, args.name, args.runtime, args.scope, args.cwd)
+        for action in ("mark-used", "keep-trial", "remove-trial")},
+     "install-helper": lambda: install_skill(None, args.runtime, args.scope, args.cwd),
      "install-skill": lambda: install_skill(args.id, args.runtime, args.scope, args.cwd,
                                           trial=args.trial, extra_roots=args.root, revision=args.revision),
      "remove-skill": lambda: remove_skill(args.name, args.runtime, args.scope, args.cwd),
      "profile": lambda: profile(args.days), "apply": lambda: apply(args.selection), "restore": restore,
      "list": lambda: list_plugin(args.plugin), "add": lambda: add(args.ids, args.disable, trial=args.trial),
      "find": lambda: find(args.need, args.limit, args.catalogs, args.github, runtime=args.runtime,
-                          cwd=args.cwd, json_output=args.json, extra_roots=args.root), "fetch": lambda: exclusive(fetch)(args.repo),
+                          cwd=args.cwd, json_output=args.json, extra_roots=args.root, active=args.active), "fetch": lambda: exclusive(fetch)(args.repo),
      "unpin": lambda: unpin(args.ids),
      "eval": lambda: eval_components(args.component, args.max_cost_usd, args.model, args.judge_model, args.runs,
                                      args.cases, args.days, args.dry_run, args.calibrate, args.run_servers,

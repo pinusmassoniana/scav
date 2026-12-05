@@ -16,23 +16,32 @@ python3 scripts/scav.py find "вычитай русский текст" --runtim
 python3 scripts/scav.py find PDF --runtime all --json
 ```
 
-Ask the client to use `find-missing-skill`, or run search directly. Search shows
-each source, its file path when available, and its status. A file in a native
-catalog is marked `local`. Plugin caches and extension folders provide candidates.
-Check the client's catalog to confirm that a skill can be invoked. In Gemini CLI
-use `/skills reload` to refresh it. Open a new session in Claude Code or Codex if
-the current catalog has not refreshed. Gemini workspace skills also require a
-trusted workspace.
+Ask the client to use `find-missing-skill`, or run search directly. Each
+JSON result gives its source, path, why it matched, current catalog
+availability, and one recommended action. Same-named sources appear in
+`alternatives` even with `--limit 1`. Files and cache entries establish
+discovery. Pass an exact ID or path with `--active` only when the current
+catalog lists it as enabled. In Gemini CLI, use `/skills reload` to refresh
+the catalog. Gemini workspace skills also require a trusted workspace.
+Open a new session in Claude Code or Codex if its catalog has not refreshed.
 
-Use a skill's exact ID from the JSON results. Use the same runtime and scope for
-installation and removal. `--scope workspace` writes into the selected
-workspace, which defaults to the current directory. Portable trials use the
-same explicit removal command.
+Use the exact ID from the JSON results when installing. `--scope workspace`
+writes into the selected workspace, which defaults to the current directory.
+Use the same runtime and scope when managing the resulting copy.
 
 ```bash
 python3 scripts/scav.py install-skill "<id from find>" --runtime gemini --trial
-python3 scripts/scav.py remove-skill "<skill-name>" --runtime gemini
+python3 scripts/scav.py trials --runtime gemini
+python3 scripts/scav.py mark-used "<skill-name>" --runtime gemini
+python3 scripts/scav.py keep-trial "<skill-name>" --runtime gemini
 ```
+
+Use `remove-trial` in place of `keep-trial` to discard the trial. A retained
+copy can still be removed with `remove-skill`. The trial commands read the
+installation receipts and explicit usage marks. For a generated Claude
+component, use the exact ID from `trials --scope plugin` with
+`--runtime claude --scope plugin`. Refresh the Claude plugin after removing
+a component in that scope.
 
 | Client | User install directory | Workspace directory |
 |---|---|---|
@@ -64,6 +73,7 @@ Code's local plugin loading or register this checkout as a local marketplace.
 | `/scav [days=90]` | Profile recent use, review the proposal, rebuild Scav, then disable approved sources |
 | `/scav find <need>` | Search local skills and plugin components |
 | `/scav add <source> <need>` | Copy and pin selected Claude components |
+| `/scav trials` | List trial sources, scopes, and usage marks |
 | `/scav unpin <id…>` | Make a pinned component eligible for pruning |
 | `/scav eval [id…]` | Preview synthetic cases and offer a paid assessment |
 | `/scav restore` | Restore absorbed source plugins and remove the generated components |

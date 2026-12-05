@@ -1,6 +1,6 @@
 ---
 description: Profile your Claude + Codex work, then rebuild Scav with only the plugin components you use and turn off the bulky source plugins
-argument-hint: "[days=90] | find <need> | add <plugin or repo> <what you want from it> | unpin <id…> | eval [id…] | restore"
+argument-hint: "[days=90] | find <need> | add <plugin or repo> <what you want from it> | trials | mark-used <trial> | keep-trial <trial> | remove-trial <trial> | unpin <id…> | eval [id…] | restore"
 ---
 
 You are running Scav. `SCAV` means `uv run ${CLAUDE_PLUGIN_ROOT}/scripts/scav.py`. `REFRESH` means `claude plugin marketplace update scav && claude plugin update scav@scav`.
@@ -8,6 +8,10 @@ You are running Scav. `SCAV` means `uv run ${CLAUDE_PLUGIN_ROOT}/scripts/scav.py
 If `$ARGUMENTS` is `restore`, run `SCAV restore`, then REFRESH, report the output and stop.
 
 If `$ARGUMENTS` starts with `find`, follow the `scav:find-missing-skill` skill and stop. Pass `--runtime claude --catalogs --json` for the initial search.
+
+If `$ARGUMENTS` starts with `trials`, run `SCAV trials --runtime claude --json`, optionally with the requested `--scope user|workspace|plugin`. Show the exact source, scope, path, and usage mark, then stop.
+
+If `$ARGUMENTS` starts with `mark-used`, `keep-trial`, or `remove-trial`, resolve the selected trial using that list. Run the corresponding SCAV command with the trial name or exact plugin ID and its scope. Run REFRESH after removing a plugin trial, then stop.
 
 If `$ARGUMENTS` starts with `unpin`, run `SCAV unpin <ids>`, report the output and stop.
 
