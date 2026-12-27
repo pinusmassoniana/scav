@@ -459,7 +459,7 @@ def gh_text(repo, path):
         return None
 
 
-def github_entries(need, limit=8):
+def github_entries(need, limit=8, *, skills_only=False):
     """SKILL.md files, and plugins or .mcp.json files offering MCP servers or hooks, on GitHub matching the need, as find
     rows. Read-only: nothing is cloned or installed. Descriptions come from each hit's own files; stars and last push
     are shown as trust signals. MCP and hook rows are listings only: their desc starts with the exact command or URL
@@ -494,6 +494,10 @@ def github_entries(need, limit=8):
             continue
         fm = frontmatter(text)
         row(repo, path, "skill", fm.get("name") or Path(path).parent.name or repo.split("/")[1], fm.get("description", ""))
+        if rows and rows[-1]["pid"] == repo and rows[-1]["path"] == path:
+            rows[-1]["_text"] = text
+    if skills_only:
+        return rows
     hits = search("filename:plugin.json", "path:.claude-plugin", n=limit) + search("filename:.mcp.json", n=limit)
     texts = {}
     for h in hits:
@@ -1352,7 +1356,7 @@ def find_action(c, runtime, confirmed):
 
 
 def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE, *,
-         runtime="claude", cwd=None, json_output=False, extra_roots=(), active=()):
+         runtime="claude", cwd=None, json_output=False, extra_roots=(), active=(), collect=False):
     manifest = load_manifest()
     origin = {v: k for k, v in manifest.get("origin", {}).items()} if not (STATE / "generation.json").exists() else {}
     comps = inventory(claude, all_fetched=True)
@@ -1401,6 +1405,8 @@ def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE, *,
         c["reason"] = {"exact_name": exact,
                        "name_terms": [word for word, terms in query_words.items() if terms & name_terms],
                        "description_terms": [word for word, terms in query_words.items() if terms & desc_terms]}
+    if collect:
+        return comps
     ranked = sorted((c for c in comps if c["kw"] > 0),
                     key=lambda c: (-c["kw"], c["availability"] != "confirmed",
                                    c["status"] not in ("local", "on", "in-scav"), c["id"]))
@@ -1506,6 +1512,7 @@ def install_skill(id_, runtime, scope, cwd, claude=CLAUDE, trial=False, extra_ro
             (local / "scripts").mkdir(parents=True)
             shutil.copy2(md, local / "SKILL.md")
             shutil.copy2(runner, local / "scripts/scav.py")
+            shutil.copy2(runner.with_name("discovery.py"), local / "scripts/discovery.py")
         else:
             if any(path.is_symlink() for path in md.parent.rglob("*")):
                 sys.exit("portable skill contains symlinks; choose a self-contained source directory")
@@ -1520,7 +1527,8 @@ def install_skill(id_, runtime, scope, cwd, claude=CLAUDE, trial=False, extra_ro
                 main.rename(local / "SKILL.md")
         if fetched:
             check_fetched_revision(component, revision)
-        receipt = {"source": id_, "runtime": runtime, "trial": trial}
+        import discovery
+        receipt = {"source": id_, "runtime": runtime, "trial": trial, "content_hash": discovery.tree_id(local)}
         if revision:
             receipt["revision"] = revision
         (local / INSTALL_RECEIPT).write_text(json.dumps(receipt, indent=2))
@@ -2378,7 +2386,12 @@ def main():
     source.add_argument("--cases-file", type=Path, help="JSON file containing explicitly selected prompts")
     e.add_argument("--calibrate", action="store_true", help="run the placebo/saboteur/partial controls instead (each vs the placebo)")
     e.add_argument("--run-servers", action="store_true", help="evaluate MCP servers: starts each one's real server, as you")
+    import discovery
+    discovery.register(sub, f, RUNTIMES)
     args = ap.parse_args()
+    if args.cmd in discovery.COMMANDS or (args.cmd == "find" and
+            (args.mode or not (args.catalogs or args.github))):
+        return discovery.dispatch(sys.modules[__name__], args)
     {"trials": lambda: trials(args.runtime, args.scope, args.cwd, json_output=args.json),
      **{action: lambda: update_trial(args.cmd, args.name, args.runtime, args.scope, args.cwd)
         for action in ("mark-used", "keep-trial", "remove-trial")},

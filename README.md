@@ -5,6 +5,78 @@ search, install, and removal commands work with Python 3.11+ on macOS and Linux.
 The Claude Code plugin also profiles usage and aggregates Claude-specific
 agents, commands, hooks, and MCP servers.
 
+## Portable discovery 0.9
+
+Use the same runner in all three clients. In Claude the plugin command is
+`/scav:scav`. A user command may also expose `/scav`. In Codex and Gemini ask
+`find-missing-skill` for the same operation. Install only one shared helper for Codex
+and Gemini when both see ~/.agents. Copy both Python files when deploying manually.
+
+```bash
+python3 scripts/scav.py internal 'ревью кода' --runtime codex --json
+python3 scripts/scav.py both 'web accessibility' --runtime gemini --json
+python3 scripts/scav.py compose 'design; react performance; accessibility' --runtime claude
+python3 scripts/scav.py better '<installed ID>' --mode both --runtime codex --json
+python3 scripts/scav.py doctor
+```
+
+Internal searches disk across clients. Private keeps the index in memory.
+External excludes known names and identical bodies. Both reserves a slot for
+each source when possible. Auto queries GitHub on weak, risky or unavailable
+local matches. GitHub needs authenticated gh. These modes transmit only
+allowlisted concepts. Legacy --github directly searches the supplied words.
+Use generic terms there. No mode downloads a repository or installs results.
+The default find mode is internal. Optional ~/.scav/config.toml settings:
+
+```toml
+[search]
+mode = "internal"
+threshold = 0.48
+trusted = ["anthropics", "openai"]
+# vectors = "/absolute/path/to/local-word-vectors.json"
+```
+
+The SQLite index caches normalized instruction terms with optional FTS5.
+`index` refreshes changed files. Local vectors are optional JSON mapping
+normalized concepts to equal-length numeric arrays. Cosine similarity expands
+matches. No weights are downloaded. The score combines coverage, title,
+checklist markers, availability and optional measured outcomes. It is a heuristic.
+Risk markers trigger review and can miss problems. Doctor checks files, CLI
+paths, duplicate names and registry state. Confirm live activation separately.
+
+### Measurements
+
+```bash
+python3 scripts/scav.py benchmark 'code review' --skill '<ID>' --runtime codex --model MODEL --cases cases.json
+python3 scripts/scav.py record 'code review' --skill '<ID>' --runtime codex --model MODEL --result pass --tokens 800 --fixes 0
+python3 scripts/scav.py gaps --tasks selected-tasks.json --runtime gemini
+```
+
+Cases look like `[{"prompt":"Name the language","contains":["Python"],"exclude":["Java"]}]`.
+Use one or more --skill options. Run each arm independently in the corresponding
+client on the same cases. Add --answers pointing at
+`{"plan_id":"...","answers":{"baseline":["..."],"<ID>":["..."]}}`.
+The grader checks case-insensitive strings and reports paired pass-rate
+differences. --record stores outcomes once per plan, version and case.
+Search with the same --model and task. Results are scoped by client, model,
+instruction and script hash, and normalized task. No automatic billing or
+chat reading. Gaps takes a JSON array of selected task summaries.
+
+### Maintenance
+
+Run `updates --runtime codex` after refreshing a reviewed local source
+(`fetch OWNER/REPO` for GitHub). Inspect changed files and risks. Apply with
+`upgrade NAME --runtime codex --source-hash HASH` and for fetched sources
+`--revision COMMIT`. Use `rollback NAME --runtime codex` to restore the previous
+copy. Only managed portable skills participate. Upgrade the helper separately.
+
+Use `sync --runtime codex --export manifest.json` for hashes. Optionally add
+`--bundle NEW_DIRECTORY` to export the portable payloads, excluding the helper.
+Review files before transfer. At destination use `sync --runtime codex --manifest
+manifest.json --root NEW_DIRECTORY`. Add --apply after review to import missing
+matching local sources. Existing conflicts are preserved. No deletion, automatic
+SSH, credential sync or history sync.
+
 ## Find and install skills
 
 From this checkout, install the search helper for one client. Repeat with
@@ -61,7 +133,7 @@ Review any code the skill asks the client to run before use.
 ## Claude Code plugin
 
 ```bash
-claude plugin marketplace add rrrozhd/scav
+claude plugin marketplace add 'https://github.com/pinusmassoniana/scav.git#universal-skills'
 claude plugin install scav@scav
 ```
 
