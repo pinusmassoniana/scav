@@ -1,6 +1,6 @@
 ---
 name: find-missing-skill
-description: Scav 0.9.0. Find, compare, benchmark, combine, install, update and sync skills in Claude Code, Codex or Gemini. Поиск внутренних и внешних скиллов, подбор и проверка качества.
+description: Scav 0.9.1. Find, compare, benchmark, combine, install, update and sync skills in Claude Code, Codex or Gemini. Поиск внутренних и внешних скиллов, подбор и проверка качества.
 ---
 
 1. Identify the client and enabled catalog. For discovery requests, compare candidates even if one is active. For ordinary work use the requested active skill directly.

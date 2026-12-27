@@ -17,7 +17,7 @@ python3 scripts/scav.py internal 'ревью кода' --runtime codex --json
 python3 scripts/scav.py both 'web accessibility' --runtime gemini --json
 python3 scripts/scav.py compose 'design; react performance; accessibility' --runtime claude
 python3 scripts/scav.py better '<installed ID>' --mode both --runtime codex --json
-python3 scripts/scav.py doctor
+python3 scripts/scav.py doctor --live
 ```
 
 Internal searches disk across clients. Private keeps the index in memory.
@@ -42,7 +42,7 @@ normalized concepts to equal-length numeric arrays. Cosine similarity expands
 matches. No weights are downloaded. The score combines coverage, title,
 checklist markers, availability and optional measured outcomes. It is a heuristic.
 Risk markers trigger review and can miss problems. Doctor checks files, CLI
-paths, duplicate names and registry state. Confirm live activation separately.
+paths, duplicate names and registry state. Add --live to inspect the Claude plugin registry, Codex prompt catalog and Gemini skills list. Model authentication is separate.
 
 ### Measurements
 
@@ -56,6 +56,14 @@ Cases look like `[{"prompt":"Name the language","contains":["Python"],"exclude":
 Use one or more --skill options. Run each arm independently in the corresponding
 client on the same cases. Add --answers pointing at
 `{"plan_id":"...","answers":{"baseline":["..."],"<ID>":["..."]}}`.
+For automatic comparisons, pass an explicitly reviewed executable via
+`--runner /absolute/path --max-calls N` instead of --answers. The executable
+receives JSON on stdin (runtime, model, prompt, instructions) and writes plain
+answer text to stdout. Empty instructions designate baseline. The executable
+inherits your environment and is responsible for client isolation, tool restrictions,
+and spend limits. The call limit counts harness invocations. Never use an
+unreviewed candidate script as the harness.
+
 The grader checks case-insensitive strings and reports paired pass-rate
 differences. --record stores outcomes once per plan, version and case.
 Search with the same --model and task. Results are scoped by client, model,

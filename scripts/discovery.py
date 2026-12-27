@@ -15,7 +15,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 MODES = ("internal", "external", "both", "auto", "private")
 COMMANDS = (
     *MODES,
@@ -220,6 +220,8 @@ def rank(db, rows, need, runtime, model, threshold, trusted=(), vectors=None):
     query = terms(need)
     qv = vector(query, vectors or {})
     focus = query - {"text", "web", "document", "code", "audit", "review"}
+    if "accessibility" in query:
+        focus = {"accessibility"}
     if "ocr" in query:
         focus = {"ocr"}
     if "review" in query and "code" in query:
@@ -307,6 +309,8 @@ def rank(db, rows, need, runtime, model, threshold, trusted=(), vectors=None):
             if c["status"] in ("on", "in-scav", "local")
             else 0
         )
+        if focus and focus == title:
+            score += 5
         if title == query:
             score += 8
         if {"code", "review"} <= query:
@@ -365,7 +369,13 @@ def task_key(need):
 
 def local_rows(s, a, db):
     rows = s.find(
-        "", runtime="all", cwd=a.cwd, extra_roots=a.root, active=a.active, collect=True
+        "",
+        runtime="all",
+        cwd=a.cwd,
+        extra_roots=a.root,
+        active=a.active,
+        collect=True,
+        preferred=a.runtime,
     )
     for c in rows:
         pid = c["pid"]
@@ -386,6 +396,7 @@ def local_rows(s, a, db):
         c["_info"] = analyze(db, c)
         if c["_info"] and c.get("path"):
             # Key measurements by all instructions and accompanying assets, including scripts.
+            c["_info"]["document_hash"] = c["_info"]["revision"]
             parent = Path(c["path"]).parent
             if (parent / "scripts").is_dir():
                 try:
@@ -440,6 +451,8 @@ def unique(ranked, pool, limit):
 
 
 def search(s, a, db, local, need, mode):
+    if a.runtime in ("codex", "gemini"):
+        local = [c for c in local if c["kind"] == "skill"]
     pool = local
     if a.cmd == "better":
         ref = select(local, need)
@@ -576,11 +589,47 @@ def benchmark(db, a, local):
         runtime=a.runtime, model=a.model, task=task_key(a.need), arms=arms, cases=cases
     )
     plan_id = digest(json.dumps(plan, sort_keys=True).encode())
-    if not a.answers:
+    if a.runner:
+        if not a.model or not a.max_calls or len(cases) * len(arms) > a.max_calls:
+            raise SystemExit(
+                "Supply --model and a sufficient explicit --max-calls budget."
+            )
+        # Only an explicitly selected harness is executed. Do not pass the answer key.
+        harness = a.runner.resolve(strict=True)
+        responses = {key: [] for key in arms}
+        for case in cases:
+            for key, rev in arms.items():
+                instructions = ""
+                if rev:
+                    c = select(local, key)
+                    instructions = Path(c["path"]).read_text()
+                    if digest(instructions.encode()) != c["_info"]["document_hash"]:
+                        raise SystemExit("Instructions changed during comparison.")
+                request = dict(
+                    runtime=a.runtime,
+                    model=a.model,
+                    prompt=case["prompt"],
+                    instructions=instructions,
+                )
+                with tempfile.TemporaryDirectory() as work:
+                    proc = subprocess.run(
+                        [str(harness)],
+                        cwd=work,
+                        input=json.dumps(request),
+                        text=True,
+                        capture_output=True,
+                        timeout=180,
+                    )
+                if proc.returncode:
+                    raise SystemExit("Benchmark harness failed. No outcomes recorded.")
+                responses[key].append(proc.stdout)
+        data = dict(plan_id=plan_id, answers=responses)
+    elif not a.answers:
         return dict(
             plan_id=plan_id, **plan, calls=len(arms) * len(cases), automatic_calls=0
         )
-    data = json.loads(a.answers.read_text())
+    else:
+        data = json.loads(a.answers.read_text())
     if data.get("plan_id") != plan_id or set(data["answers"]) != set(arms):
         raise SystemExit("Answers do not match this plan or revision.")
     scores = {}
@@ -787,6 +836,17 @@ def sync(s, a, local):
             and (c["pid"] == "extra" or c["pid"].endswith((":user", ":workspace")))
             and tree_id(Path(c["path"]).parent) == value
         ]
+        if a.root:
+            explicit = [
+                c
+                for c in matches
+                if any(
+                    Path(c["path"]).resolve().is_relative_to(root.resolve())
+                    for root in a.root
+                )
+            ]
+            if explicit:
+                matches = explicit
         if len(matches) == 1:
             with contextlib.redirect_stdout(None):
                 s.install_skill(
@@ -842,12 +902,50 @@ def doctor(s, a, local):
     if not shutil.which("gh"):
         issues.append("gh unavailable for public search")
     dup = collections.Counter(c["name"] for c in local if c["kind"] == "skill")
+    catalog = {}
+    if a.live:
+        for name, cmd in {
+            "codex": ["codex", "debug", "prompt-input", "test"],
+            "gemini": ["gemini", "skills", "list"],
+            "claude": ["claude", "plugin", "list", "--json"],
+        }.items():
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    res = subprocess.run(
+                        cmd,
+                        cwd=td,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                if name == "claude":
+                    ok = any(
+                        p.get("id") == "scav@scav"
+                        and p.get("enabled")
+                        and p.get("version") == VERSION
+                        for p in json.loads(res.stdout)
+                    )
+                elif name == "codex":
+                    ok = (
+                        "find-missing-skill" in res.stdout
+                        and "scav:find-missing-skill" not in res.stdout
+                    )
+                else:
+                    ok = bool(
+                        re.search(r"find-missing-skill\s+\[Enabled\]", res.stdout)
+                    )
+                catalog[name] = bool(ok and not res.returncode)
+            except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
+                catalog[name] = False
+            if not catalog[name]:
+                issues.append(name + ": catalog check failed")
     return dict(
         version=VERSION,
         helpers=copies,
         issues=issues,
         duplicates={k: v for k, v in dup.items() if v > 1},
-        catalog="Verify enabled skills in a fresh client",
+        catalog=catalog or "Use doctor --live for native catalog checks",
         indexed=len(local),
     )
 
@@ -880,8 +978,17 @@ def register(sub, f, runtimes):
                 p.add_argument("--result", choices=("pass", "fail"), required=True)
             else:
                 p.add_argument("--cases", type=Path, required=True)
-                p.add_argument("--answers", type=Path)
+                source = p.add_mutually_exclusive_group()
+                source.add_argument("--answers", type=Path)
+                source.add_argument(
+                    "--runner",
+                    type=Path,
+                    help="trusted executable reading one JSON request from stdin and returning text",
+                )
+                p.add_argument("--max-calls", type=int)
                 p.add_argument("--record", action="store_true")
+        if cmd == "doctor":
+            p.add_argument("--live", action="store_true")
         if cmd == "gaps":
             p.add_argument("--tasks", type=Path, required=True)
         if cmd in ("updates", "upgrade", "rollback", "sync"):

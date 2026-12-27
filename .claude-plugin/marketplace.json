@@ -10,7 +10,7 @@
     {
       "name": "scav",
       "description": "Aggregator: profiles your Claude + Codex conversations and ingests only the plugin components you use",
-      "version": "0.9.0",
+      "version": "0.9.1",
       "source": "./"
     }
   ]

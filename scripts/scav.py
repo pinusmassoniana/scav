@@ -1272,11 +1272,14 @@ def skill_roots(runtime, cwd, claude):
     return roots
 
 
-def local_skills(runtime, cwd, claude, extra_roots=()):
+def local_skills(runtime, cwd, claude, extra_roots=(), preferred=None):
     rows = []
     seen = set()
     roots = skill_roots(runtime, cwd, claude) if runtime != "all" else [
         item for target in RUNTIMES for item in skill_roots(target, cwd, claude)]
+    if runtime == "all" and preferred in RUNTIMES:
+        # Keep the native path when two clients point at the same physical skill.
+        roots = skill_roots(preferred, cwd, claude) + roots
     roots += [(Path(p), "extra") for p in extra_roots]
     for root, source in roots:
         cached = source.startswith(("codex:plugin:", "gemini:extension:"))
@@ -1356,7 +1359,7 @@ def find_action(c, runtime, confirmed):
 
 
 def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE, *,
-         runtime="claude", cwd=None, json_output=False, extra_roots=(), active=(), collect=False):
+         runtime="claude", cwd=None, json_output=False, extra_roots=(), active=(), collect=False, preferred=None):
     manifest = load_manifest()
     origin = {v: k for k, v in manifest.get("origin", {}).items()} if not (STATE / "generation.json").exists() else {}
     comps = inventory(claude, all_fetched=True)
@@ -1376,7 +1379,7 @@ def find(need, limit=5, catalogs=False, github=False, claude=CLAUDE, *,
         comps = [c for c in comps if c["kind"] == "skill"]
     for c in comps:
         c["id"] = source_id(c)
-    comps += local_skills(runtime, Path(cwd or Path.cwd()).resolve(), claude, extra_roots)
+    comps += local_skills(runtime, Path(cwd or Path.cwd()).resolve(), claude, extra_roots, preferred)
     comps += catalog_entries(claude) if catalogs and runtime in ("all", "claude") else []
     if github:
         try:
@@ -1476,7 +1479,9 @@ def install_skill(id_, runtime, scope, cwd, claude=CLAUDE, trial=False, extra_ro
         name = "find-missing-skill"
         id_ = "scav:helper"
     elif id_.startswith("file:"):
-        rows = local_skills("all", cwd, claude, extra_roots)
+        rows = local_skills("all", cwd, claude, extra_roots, runtime)
+        if not any(c["id"] == id_ for c in rows):
+            rows += local_skills("all", cwd, claude, extra_roots)
         row = next((c for c in rows if c["id"] == id_), None)
         if not row:
             sys.exit("skill file was not found in the selected workspace or configured roots; run find first")

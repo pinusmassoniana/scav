@@ -111,6 +111,9 @@ def test_external_privacy_and_filter(home, monkeypatch):
         ]
 
     monkeypatch.setattr(scav, "github_entries", github)
+    from functools import partial
+
+    monkeypatch.setattr(scav, "find", partial(scav.find, claude=home / ".claude"))
     monkeypatch.setattr(scav, "HOME", home)
     monkeypatch.setattr(scav, "CODEX", home / ".codex")
     monkeypatch.setattr(scav, "STATE", home / ".scav")
@@ -246,3 +249,48 @@ def test_transport(home):
     args = ["sync", "--runtime", "gemini", "--manifest", manifest, "--root", bundle]
     assert run(elsewhere, *args, "--apply")["status"]["review"] == "installed"
     assert run(elsewhere, *args)["status"]["review"] == "same"
+
+
+def test_shared_link_prefers_current_client(home):
+    claude = home / ".claude/skills"
+    claude.mkdir(parents=True)
+    (claude / "accessibility").symlink_to(home / ".agents/skills/accessibility")
+    for client in ("codex", "gemini", "claude"):
+        first = run(
+            home, "internal", "web accessibility", "--runtime", client, "--json"
+        )[0]
+        assert first["pid"] == ("claude:user" if client == "claude" else "agents:user")
+        assert first["action"] != "review_import"
+
+
+@pytest.mark.parametrize("runtime", scav.RUNTIMES)
+def test_blind_harness(home, runtime):
+    cases = home / "cases.json"
+    cases.write_text('[{"prompt":"color?","contains":["blue"]}]')
+    runner = home / "harness"
+    runner.write_text(f"""#!{sys.executable}
+import json,sys
+item=json.load(sys.stdin)
+assert set(item)=={{"runtime","model","prompt","instructions"}}
+assert item["runtime"]=="{runtime}"
+print("blue" if item["instructions"] else "red")
+""")
+    runner.chmod(0o700)
+    args = [
+        "benchmark",
+        "code review",
+        "--runtime",
+        runtime,
+        "--model",
+        "m",
+        "--cases",
+        cases,
+        "--skill",
+        "review",
+        "--runner",
+        runner,
+    ]
+    assert "budget" in run(home, *args, "--max-calls", "1", ok=False)
+    assert sorted(
+        r["delta"] for r in run(home, *args, "--max-calls", "2").values()
+    ) == [0, 1]
